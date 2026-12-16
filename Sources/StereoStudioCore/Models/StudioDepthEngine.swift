@@ -9,6 +9,7 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
     case depthAnythingV2Large = 3
     case moge2ViTB = 4
     case moge2ViTL = 5
+    // rawValue 6 は旧エンジン予約（永続化済み設定との互換性維持のため欠番・再利用禁止）
     case depthPro2Small = 7
     case depthPro2Base = 8
     case depthPro2Large = 9

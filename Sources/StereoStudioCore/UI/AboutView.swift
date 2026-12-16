@@ -69,8 +69,8 @@ public struct AboutBrandInfo {
         engineTagline: "Apple Silicon Native | High-Fidelity 2.5D Depth Stereo Engine",
         fallbackVersion: "0.3.3",
         fallbackBuild: "0.3.3",
-        websiteURL: nil,
-        websiteLabel: nil,
+        websiteURL: URL(string: "https://depthstereo.p-media.jp/"),
+        websiteLabel: "depthstereo.p-media.jp",
         copyrightText: "© 2026 DepthStereo Project. All rights reserved.",
         windowWidth: 520,
         windowHeight: 380
@@ -84,8 +84,8 @@ public struct AboutBrandInfo {
         engineTagline: "Apple Silicon Native | Dual 3DGS Engine (SHARP & InfiniSplat)",
         fallbackVersion: "2.2.5",
         fallbackBuild: "2.2.5",
-        websiteURL: nil,
-        websiteLabel: nil,
+        websiteURL: URL(string: "https://splatstereo.p-media.jp/"),
+        websiteLabel: "splatstereo.p-media.jp",
         copyrightText: "© 2026 SplatStereo Project. All rights reserved.",
         windowWidth: 520,
         windowHeight: 380
