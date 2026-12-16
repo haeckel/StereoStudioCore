@@ -435,6 +435,340 @@ final class StereoStudioCoreTests: XCTestCase {
         XCTAssertEqual(excessiveSplat.zone, .excessive)
         StereoErgonomics.configure(profile: .dibr25D)
     }
+
+    // MARK: - StereoErgonomics (Cinema Rig & Optical Conversions)
+
+    func testStereoErgonomicsCinemaRigAndOpticalConversions() {
+        // 焦点距離 <-> 垂直FOV の可逆性
+        for focal in [18.0, 35.0, 50.0, 85.0] {
+            let fov = StereoErgonomics.fovDegreesFromFocalLength(focal)
+            let roundtrip = StereoErgonomics.focalLengthMmFromFovDegrees(fov)
+            XCTAssertEqual(roundtrip, focal, accuracy: 0.001)
+        }
+
+        // プロファイル別の depth <-> interaxialMm の可逆性
+        for profile in [StereoCalibrationProfile.dibr25D, .gaussianSplat3D] {
+            StereoErgonomics.configure(profile: profile)
+            let interaxial = StereoErgonomics.interaxialMmFromDepth(StereoErgonomics.optimalComfortDepth)
+            XCTAssertEqual(interaxial, 64.0, accuracy: 0.001)
+            let back = StereoErgonomics.depthFromInteraxialMm(interaxial)
+            XCTAssertEqual(back, StereoErgonomics.optimalComfortDepth, accuracy: 0.001)
+        }
+        StereoErgonomics.configure(profile: .dibr25D)
+
+        // Bercovitz 最適基線長: 正常系・クランプ・近遠逆転耐性
+        let normal = StereoErgonomics.calculateBercovitzInteraxial(zNear: 1.5, zFar: 8.0, focalLengthMm: 35.0)
+        XCTAssertGreaterThanOrEqual(normal, 5.0)
+        XCTAssertLessThanOrEqual(normal, 250.0)
+        let reversed = StereoErgonomics.calculateBercovitzInteraxial(zNear: 8.0, zFar: 1.5, focalLengthMm: 35.0)
+        XCTAssertEqual(reversed, normal, accuracy: 0.0001)
+
+        // 収束距離と安全ゾーン境界
+        XCTAssertEqual(StereoErgonomics.calculateConvergenceDistance(zNear: 2.0, zFar: 6.0, popOutRatio: 0.25), 3.0, accuracy: 0.0001)
+        XCTAssertEqual(StereoErgonomics.evaluateSafetyZone(disparityAngleDeg: 0.80), .comfortable)
+        XCTAssertEqual(StereoErgonomics.evaluateSafetyZone(disparityAngleDeg: 1.00), .moderate)
+        XCTAssertEqual(StereoErgonomics.evaluateSafetyZone(disparityAngleDeg: 1.50), .excessive)
+        XCTAssertEqual(StereoErgonomics.computeDiopterDelta(disparityAngleDeg: 1.0), 0.2687, accuracy: 0.0001)
+    }
+
+    // MARK: - StudioUndoHistory
+
+    func testSnapshotUndoStackLifecycleAndMaxDepth() {
+        let stack = StudioSnapshotUndoStack<Int>(maxDepth: 3)
+        XCTAssertFalse(stack.canUndo)
+        XCTAssertFalse(stack.canRedo)
+
+        stack.push(1, actionName: "Step 1")
+        // 重複スナップショットは isEqual により無視される
+        stack.push(1, actionName: "Duplicate", isEqual: ==)
+        stack.push(2, actionName: "Step 2")
+        stack.push(3, actionName: "Step 3")
+        stack.push(4, actionName: "Step 4") // maxDepth=3 のため Step 1 が押し出される
+
+        XCTAssertTrue(stack.canUndo)
+        XCTAssertEqual(stack.undoActionName, "Step 4")
+
+        XCTAssertEqual(stack.undo(currentSnapshot: 5), 4)
+        XCTAssertTrue(stack.canRedo)
+        XCTAssertEqual(stack.redoActionName, "Step 4")
+
+        XCTAssertEqual(stack.undo(currentSnapshot: 4), 3)
+        XCTAssertEqual(stack.undo(currentSnapshot: 3), 2)
+        XCTAssertNil(stack.undo(currentSnapshot: 2)) // Step 1 は上限超過で破棄済み
+
+        // Redo で元に戻せる
+        XCTAssertEqual(stack.redo(currentSnapshot: 2), 3)
+        // 新しい push で redoStack がクリアされる
+        stack.push(99, actionName: "Branch")
+        XCTAssertFalse(stack.canRedo)
+
+        stack.clear()
+        XCTAssertFalse(stack.canUndo)
+        XCTAssertFalse(stack.canRedo)
+    }
+
+    func testStudioUndoHelperRoundtrip() {
+        final class Box { var value: Int = 0 }
+        let box = Box()
+        let um = UndoManager()
+        um.groupsByEvent = false
+
+        um.beginUndoGrouping()
+        box.value = 10
+        StudioUndoHelper.registerValueChange(
+            undoManager: um,
+            target: box,
+            actionName: "Set 10",
+            oldValue: 0,
+            newValue: 10
+        ) { target, val in
+            target.value = val
+        }
+        um.endUndoGrouping()
+
+        XCTAssertTrue(um.canUndo)
+        XCTAssertEqual(um.undoActionName, "Set 10")
+        um.undo()
+        XCTAssertEqual(box.value, 0)
+        XCTAssertTrue(um.canRedo)
+        um.redo()
+        XCTAssertEqual(box.value, 10)
+    }
+
+    // MARK: - SpatialMediaMP4Injector
+
+    func testSpatialMediaMP4InjectorEmbedsST3DAndSV3DAndShiftsSTCO() throws {
+        // 最小限の有効な MP4 (ftyp + moov[trak/mdia/(hdlr:vide + minf/stbl/(stsd + stco))] + mdat) を構築
+        func makeBox(_ type: String, payload: Data) -> Data {
+            var d = Data()
+            var size = UInt32(8 + payload.count).bigEndian
+            Swift.withUnsafeBytes(of: &size) { d.append(contentsOf: $0) }
+            d.append(contentsOf: type.utf8)
+            d.append(payload)
+            return d
+        }
+        func u32be(_ v: UInt32) -> Data {
+            var be = v.bigEndian
+            return Swift.withUnsafeBytes(of: &be) { Data($0) }
+        }
+        func readU32BE(_ data: Data, at offset: Int) -> UInt32 {
+            var val: UInt32 = 0
+            _ = Swift.withUnsafeMutableBytes(of: &val) { data.copyBytes(to: $0, from: offset..<(offset + 4)) }
+            return UInt32(bigEndian: val)
+        }
+
+        let ftyp = makeBox("ftyp", payload: Data("isom\0\0\0\0isom".utf8))
+        var hdlrPayload = Data(repeating: 0, count: 8) // ver/flags + pre_defined
+        hdlrPayload.append(contentsOf: "vide".utf8)
+        hdlrPayload.append(Data(repeating: 0, count: 12))
+        let hdlr = makeBox("hdlr", payload: hdlrPayload)
+
+        let sampleEntry = makeBox("avc1", payload: Data(repeating: 0, count: 16))
+        var stsdPayload = Data()
+        stsdPayload.append(u32be(0)) // ver/flags
+        stsdPayload.append(u32be(1)) // entry_count
+        stsdPayload.append(sampleEntry)
+        let stsd = makeBox("stsd", payload: stsdPayload)
+
+        let initialChunkOffset: UInt32 = 512
+        var stcoPayload = Data()
+        stcoPayload.append(u32be(0)) // ver/flags
+        stcoPayload.append(u32be(1)) // entry_count
+        stcoPayload.append(u32be(initialChunkOffset))
+        let stco = makeBox("stco", payload: stcoPayload)
+
+        let stbl = makeBox("stbl", payload: stsd + stco)
+        let minf = makeBox("minf", payload: stbl)
+        let mdia = makeBox("mdia", payload: hdlr + minf)
+        let trak = makeBox("trak", payload: mdia)
+        let moov = makeBox("moov", payload: trak)
+        let mdat = makeBox("mdat", payload: Data([0xDE, 0xAD, 0xBE, 0xEF]))
+
+        let originalMP4 = ftyp + moov + mdat
+        let tmpURL = FileManager.default.temporaryDirectory.appendingPathComponent("test_spatial_\(UUID().uuidString).mp4")
+        try originalMP4.write(to: tmpURL)
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        let ok = SpatialMediaMP4Injector.inject(into: tmpURL, stereoMode: .leftRight, isHalfSphere: true)
+        XCTAssertTrue(ok)
+
+        let updated = try Data(contentsOf: tmpURL)
+        let delta = updated.count - originalMP4.count
+        XCTAssertGreaterThan(delta, 0)
+
+        // st3d ボックスと stereoMode == 2 (leftRight) が含まれること
+        let st3dMarker = Data("st3d".utf8)
+        guard let st3dRange = updated.range(of: st3dMarker) else {
+            return XCTFail("st3d box not found in injected MP4")
+        }
+        XCTAssertEqual(updated[st3dRange.upperBound + 4], SpatialMediaMP4Injector.StereoMode.leftRight.rawValue)
+
+        // sv3d / equi ボックスが含まれ、isHalfSphere=true により bounds_left/right == 0x4000_0000 であること
+        XCTAssertNotNil(updated.range(of: Data("sv3d".utf8)))
+        guard let equiRange = updated.range(of: Data("equi".utf8)) else {
+            return XCTFail("equi box not found in injected MP4")
+        }
+        let boundsLeft = readU32BE(updated, at: equiRange.upperBound + 12)
+        let boundsRight = readU32BE(updated, at: equiRange.upperBound + 16)
+        XCTAssertEqual(boundsLeft, 0x4000_0000)
+        XCTAssertEqual(boundsRight, 0x4000_0000)
+
+        // moov が mdat より前にあるため、stco のチャンクオフセットが delta 分シフトされていること
+        guard let stcoRange = updated.range(of: Data("stco".utf8)) else {
+            return XCTFail("stco box not found in injected MP4")
+        }
+        let shiftedOffset = readU32BE(updated, at: stcoRange.upperBound + 8)
+        XCTAssertEqual(shiftedOffset, initialChunkOffset + UInt32(delta))
+
+        // 無効なファイルに対しては false を返すこと
+        let invalidURL = FileManager.default.temporaryDirectory.appendingPathComponent("invalid_\(UUID().uuidString).mp4")
+        try Data("not an mp4".utf8).write(to: invalidURL)
+        defer { try? FileManager.default.removeItem(at: invalidURL) }
+        XCTAssertFalse(SpatialMediaMP4Injector.inject(into: invalidURL, stereoMode: .topBottom))
+    }
+
+    // MARK: - StudioStereoFrameCompositor
+
+    func testStudioStereoFrameCompositorSBSAndLRRL() {
+        let w = 4
+        let h = 2
+        let left = (0..<(w * h)).flatMap { _ in [UInt8(200), UInt8(10), UInt8(20)] }
+        let right = (0..<(w * h)).flatMap { _ in [UInt8(30), UInt8(180), UInt8(240)] }
+
+        let fullSBS = StudioStereoFrameCompositor.combineSBS(left: left, right: right, width: w, height: h, halfWidth: false)
+        XCTAssertEqual(fullSBS.width, w * 2)
+        XCTAssertEqual(fullSBS.height, h)
+        XCTAssertEqual(Array(fullSBS.rgb[0..<3]), [200, 10, 20])
+        XCTAssertEqual(Array(fullSBS.rgb[(w * 3)..<(w * 3 + 3)]), [30, 180, 240])
+
+        let halfSBS = StudioStereoFrameCompositor.combineSBS(left: left, right: right, width: w, height: h, halfWidth: true)
+        XCTAssertEqual(halfSBS.width, w)
+        XCTAssertEqual(halfSBS.height, h)
+        XCTAssertEqual(halfSBS.rgb.count, w * h * 3)
+
+        let lrrl = StudioStereoFrameCompositor.combineLRRL(left: left, right: right, width: w, height: h, borderSize: 0.0)
+        XCTAssertEqual(lrrl.count, (w * 2) * (h * 2) * 3)
+        // 上段左 = L, 上段右 = R, 下段左 = R, 下段右 = L
+        let outW = w * 2
+        XCTAssertEqual(Array(lrrl[0..<3]), [200, 10, 20])
+        XCTAssertEqual(Array(lrrl[(w * 3)..<(w * 3 + 3)]), [30, 180, 240])
+        let botLeft = h * outW * 3
+        XCTAssertEqual(Array(lrrl[botLeft..<(botLeft + 3)]), [30, 180, 240])
+        XCTAssertEqual(Array(lrrl[(botLeft + w * 3)..<(botLeft + w * 3 + 3)]), [200, 10, 20])
+
+        // ボーダー描画時は外周ピクセルが指定色になること
+        let bordered = StudioStereoFrameCompositor.combineLRRL(left: left, right: right, width: w, height: h, borderSize: 2.0, borderColorHex: "#112233")
+        XCTAssertEqual(Array(bordered[0..<3]), [0x11, 0x22, 0x33])
+    }
+
+    func testStudioStereoFrameCompositorAnaglyphPolarizedAndDepthGrayscale() {
+        let w = 2
+        let h = 2
+        let left: [UInt8] = [
+            200, 100, 50,  200, 100, 50,
+            200, 100, 50,  200, 100, 50
+        ]
+        let right: [UInt8] = [
+            10, 160, 220,  10, 160, 220,
+            10, 160, 220,  10, 160, 220
+        ]
+
+        // Color Anaglyph: R=left.R, G=right.G, B=right.B
+        let colorAna = StudioStereoFrameCompositor.makeAnaglyph(left: left, right: right, width: w, height: h, mode: .color)
+        XCTAssertEqual(Array(colorAna[0..<3]), [200, 160, 220])
+
+        // Gray Anaglyph: R=lum(L), G=B=lum(R)
+        let grayAna = StudioStereoFrameCompositor.makeAnaglyph(left: left, right: right, width: w, height: h, mode: .gray)
+        XCTAssertEqual(grayAna[1], grayAna[2])
+        XCTAssertNotEqual(grayAna[0], grayAna[1])
+
+        // Dubois Anaglyph: 有効なバイト数で生成されること
+        let duboisAna = StudioStereoFrameCompositor.makeAnaglyph(left: left, right: right, width: w, height: h, mode: .dubois)
+        XCTAssertEqual(duboisAna.count, w * h * 3)
+
+        // Polarized: 偶数行=左目, 奇数行=右目
+        let polarized = StudioStereoFrameCompositor.makePolarized(left: left, right: right, width: w, height: h)
+        XCTAssertEqual(Array(polarized[0..<3]), [200, 100, 50])
+        XCTAssertEqual(Array(polarized[(w * 3)..<(w * 3 + 3)]), [10, 160, 220])
+
+        // Depth Grayscale: 0.0 -> 0, 1.0 -> 255
+        let depth = StudioStereoFrameCompositor.makeDepthGrayscaleRGB(
+            disparityMap: [0.0, 1.0, 0.5, 0.0],
+            depthW: 2,
+            depthH: 2,
+            targetW: 2,
+            targetH: 2
+        )
+        XCTAssertEqual(depth.count, 12)
+        XCTAssertEqual(depth[0], depth[1])
+        XCTAssertEqual(depth[1], depth[2])
+        XCTAssertLessThan(depth[0], 10)
+        XCTAssertGreaterThan(depth[3], 200)
+
+        // 不正入力時は安全にゼロ埋め配列を返す
+        let invalidDepth = StudioStereoFrameCompositor.makeDepthGrayscaleRGB(disparityMap: [], depthW: 2, depthH: 2, targetW: 2, targetH: 2)
+        XCTAssertEqual(invalidDepth, [UInt8](repeating: 0, count: 12))
+    }
+
+    // MARK: - StudioDepthEngine & Brand Metadata Integrity
+
+    func testStudioDepthEngineCatalogIntegrity() {
+        let all = StudioDepthEngine.allCases
+        XCTAssertEqual(all.count, 9)
+        XCTAssertEqual(Set(all.map(\.rawValue)).count, all.count, "rawValue must be unique")
+        XCTAssertNil(StudioDepthEngine(rawValue: 6), "rawValue 6 must remain reserved")
+
+        for engine in all {
+            XCTAssertFalse(engine.shortLabel.isEmpty)
+            XCTAssertFalse(engine.displayName.isEmpty)
+            XCTAssertFalse(engine.displayNameEN.isEmpty)
+            XCTAssertFalse(engine.candidateHuggingFaceRepos.isEmpty)
+            XCTAssertFalse(engine.primaryPackageName.isEmpty)
+            XCTAssertFalse(engine.candidateFileNames.isEmpty)
+        }
+
+        XCTAssertTrue(StudioDepthEngine.moge2ViTL.isMoGeEngine)
+        XCTAssertTrue(StudioDepthEngine.moge2ViTL.prefersCPUAndGPU)
+        XCTAssertTrue(StudioDepthEngine.depthPro2Large.isDepthPro2Engine)
+        XCTAssertTrue(StudioDepthEngine.depthPro2Large.isAppleEngine)
+        XCTAssertTrue(StudioDepthEngine.depthPro2Large.prefersCPUAndGPU)
+        XCTAssertFalse(StudioDepthEngine.depthAnythingV2Small.prefersCPUAndGPU)
+    }
+
+    func testUpdateBrandConfigAndMetadataSchemaDecoding() throws {
+        let brands: [StudioUpdateBrandConfig] = [.panorStereo, .depthStereo, .splatStereo, .viewStereo]
+        for brand in brands {
+            XCTAssertEqual(brand.updateJsonURL.scheme, "https")
+            XCTAssertEqual(brand.websiteURL.scheme, "https")
+            XCTAssertFalse(brand.fallbackVersion.isEmpty)
+            XCTAssertTrue(brand.defaultDMGFileName.hasSuffix(".dmg"))
+        }
+
+        // minimum_supported_version を含む正規スキーマはデコード成功
+        let validJSON = """
+        {
+          "latest_version": "0.3.4",
+          "release_date": "2026-12-10",
+          "download_url": "https://viewstereo.p-media.jp/ViewStereo.dmg",
+          "changelog": { "ja": "改善", "en": "Improvements" },
+          "minimum_supported_version": "0.1.0"
+        }
+        """
+        let decoded = try JSONDecoder().decode(StudioUpdateMetadata.self, from: Data(validJSON.utf8))
+        XCTAssertEqual(decoded.latestVersion, "0.3.4")
+        XCTAssertEqual(decoded.minimumSupportedVersion, "0.1.0")
+
+        // minimum_supported_version 欠落時はデコード失敗すること（スキーマ契約の保証）
+        let missingMinVersionJSON = """
+        {
+          "latest_version": "0.3.4",
+          "release_date": "2026-12-10",
+          "download_url": "https://viewstereo.p-media.jp/ViewStereo.dmg",
+          "changelog": { "ja": "改善" }
+        }
+        """
+        XCTAssertThrowsError(try JSONDecoder().decode(StudioUpdateMetadata.self, from: Data(missingMinVersionJSON.utf8)))
+    }
 }
 
 private final class MockPhotoLibraryBackend: PhotoLibraryDeliveryBackend, @unchecked Sendable {
