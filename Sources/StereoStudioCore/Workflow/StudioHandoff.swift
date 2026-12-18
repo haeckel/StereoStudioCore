@@ -45,7 +45,7 @@ public enum StudioAppTarget: String, Codable, CaseIterable {
 }
 
 /// 深度・視差値の方向規約（アプリ間の向きの違いを自動吸収するためのメタデータ）
-public enum StudioDepthConvention: String, Codable, Equatable {
+public enum StudioDepthConvention: String, Codable, Equatable, Sendable {
     /// 0.0 = 奥（遠景）、1.0 = 手前（近景）（ViewStereo / SplatStereo 規約）
     case disparityNearHigh = "disparity_near_high"
     /// 0.0 = 手前（近景）、1.0 = 奥（遠景）（DepthStereo / 深度マップ規約）

@@ -38,7 +38,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.PanorStereo",
         updateJsonURL: URL(string: "https://panorstereo.p-media.jp/update.json")!,
         websiteURL: URL(string: "https://panorstereo.p-media.jp")!,
-        fallbackVersion: "0.4.5",
+        fallbackVersion: "0.4.6",
         skippedVersionDefaultsKey: "PanorStereo_SkippedVersion",
         defaultDMGFileName: "PanorStereo.dmg"
     )
@@ -48,7 +48,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.DepthStereo",
         updateJsonURL: URL(string: "https://depthstereo.p-media.jp/update.json")!,
         websiteURL: URL(string: "https://depthstereo.p-media.jp")!,
-        fallbackVersion: "0.3.3",
+        fallbackVersion: "0.3.4",
         skippedVersionDefaultsKey: "DepthStereo_SkippedVersion",
         defaultDMGFileName: "DepthStereo.dmg"
     )

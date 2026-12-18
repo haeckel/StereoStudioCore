@@ -769,6 +769,306 @@ final class StereoStudioCoreTests: XCTestCase {
         """
         XCTAssertThrowsError(try JSONDecoder().decode(StudioUpdateMetadata.self, from: Data(missingMinVersionJSON.utf8)))
     }
+
+    // MARK: - DIBR Occlusion & Ghosting Regression Tests
+
+    func testDIBRForwardZBufferEliminatesGhostingAndFillsOcclusionWithBackgroundGPUAndCPU() {
+        XCTAssertTrue(StudioMetalDIBR.shared.isAvailable, "Metal DIBR pipeline must compile and be available on macOS")
+
+        // GPU 経路 (320x240 = 76,800 >= 65,536) と CPU 経路 (160x80 = 12,800 < 65,536) の両方を検証
+        let configs: [(w: Int, h: Int, depthDiv: Int, label: String)] = [
+            (320, 240, 1, "GPU-FullResDepth"),
+            (320, 240, 4, "GPU-LowResDepth"),
+            (160, 80, 1, "CPU-FullResDepth"),
+            (160, 80, 4, "CPU-LowResDepth")
+        ]
+
+        for cfg in configs {
+            let w = cfg.w
+            let h = cfg.h
+            let depthW = w / cfg.depthDiv
+            let depthH = h / cfg.depthDiv
+
+            // 青背景 (30, 120, 220, d=0.0) の中央に赤い前景柱 (230, 30, 30, d=1.0)
+            let fgStart = Int(Double(w) * 0.40)
+            let fgEnd = Int(Double(w) * 0.60)
+            var baseRGB = [UInt8](repeating: 0, count: w * h * 3)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let idx = (y * w + x) * 3
+                    let isFG = x >= fgStart && x < fgEnd && y >= h / 6 && y < (h * 5) / 6
+                    if isFG {
+                        baseRGB[idx] = 230; baseRGB[idx + 1] = 30; baseRGB[idx + 2] = 30
+                    } else {
+                        baseRGB[idx] = 30; baseRGB[idx + 1] = 120; baseRGB[idx + 2] = 220
+                    }
+                }
+            }
+
+            var disp = [Float](repeating: 0.0, count: depthW * depthH)
+            for y in 0..<depthH {
+                let imgY = Int((Float(y) + 0.5) * Float(h) / Float(depthH))
+                for x in 0..<depthW {
+                    let imgX = Int((Float(x) + 0.5) * Float(w) / Float(depthW))
+                    let isFG = imgX >= fgStart && imgX < fgEnd && imgY >= h / 6 && imgY < (h * 5) / 6
+                    disp[y * depthW + x] = isFG ? 1.0 : 0.0
+                }
+            }
+
+            // targetDisparityPercent = 6.0%, focusRatio = 0.5 → halfBaseline = w * 0.03
+            // 前景 (d=1.0) は左目で +w*0.015、右目で -w*0.015 シフト
+            // 背景 (d=0.0) は左目で -w*0.015、右目で +w*0.015 シフト
+            let (leftRGB, rightRGB) = StudioVideoDepthSynthesizer.shared.synthesizeStereoPair(
+                baseRGB: baseRGB,
+                width: w,
+                height: h,
+                disparityMap: disp,
+                depthW: depthW,
+                depthH: depthH,
+                targetDisparityPercent: 6.0,
+                depthGamma: 1.0,
+                depthContrast: 0.0,
+                focusRatio: 0.5,
+                useLaMaCleanPlate: false,
+                autoCropBorders: false
+            )
+
+            let shiftPx = Int((Double(w) * 0.015).rounded())
+            let midY = h / 2
+
+            // 1. 左目のオクルージョン領域（元前景の左端付近: fgStart ..< fgStart + shiftPx - 2）は
+            //    完全に青背景で埋まっており、赤い前景ゴースト（分身）が出ていないこと
+            for x in (fgStart - shiftPx + 2)..<(fgStart + shiftPx - 2) {
+                let idx = (midY * w + x) * 3
+                let r = leftRGB[idx]
+                let b = leftRGB[idx + 2]
+                XCTAssertLessThan(r, 80, "[\(cfg.label)] Left eye occlusion at x=\(x) leaked foreground red (\(r))")
+                XCTAssertGreaterThan(b, 160, "[\(cfg.label)] Left eye occlusion at x=\(x) missing background blue (\(b))")
+            }
+
+            // 2. 左目の前景移動先（fgEnd ..< fgEnd + shiftPx - 2）が背景に削られず赤前景で覆われていること
+            for x in (fgStart + shiftPx + 2)..<(fgEnd + shiftPx - 2) {
+                let idx = (midY * w + x) * 3
+                let r = leftRGB[idx]
+                let b = leftRGB[idx + 2]
+                XCTAssertGreaterThan(r, 180, "[\(cfg.label)] Left eye foreground at x=\(x) was clipped (r=\(r))")
+                XCTAssertLessThan(b, 80, "[\(cfg.label)] Left eye foreground at x=\(x) contaminated by blue (b=\(b))")
+            }
+
+            // 3. 右目のオクルージョン領域（元前景の右端付近: fgEnd - shiftPx + 2 ..< fgEnd + shiftPx - 2）は
+            //    完全に青背景で埋まっており、赤い前景ゴーストが出ていないこと
+            for x in (fgEnd - shiftPx + 2)..<(fgEnd + shiftPx - 2) {
+                let idx = (midY * w + x) * 3
+                let r = rightRGB[idx]
+                let b = rightRGB[idx + 2]
+                XCTAssertLessThan(r, 80, "[\(cfg.label)] Right eye occlusion at x=\(x) leaked foreground red (\(r))")
+                XCTAssertGreaterThan(b, 160, "[\(cfg.label)] Right eye occlusion at x=\(x) missing background blue (\(b))")
+            }
+
+            // 4. 右目の前景移動先（fgStart - shiftPx + 2 ..< fgEnd - shiftPx - 2）が赤前景で覆われていること
+            for x in (fgStart - shiftPx + 2)..<(fgEnd - shiftPx - 2) {
+                let idx = (midY * w + x) * 3
+                let r = rightRGB[idx]
+                let b = rightRGB[idx + 2]
+                XCTAssertGreaterThan(r, 180, "[\(cfg.label)] Right eye foreground at x=\(x) was clipped (r=\(r))")
+                XCTAssertLessThan(b, 80, "[\(cfg.label)] Right eye foreground at x=\(x) contaminated by blue (b=\(b))")
+            }
+        }
+    }
+
+    func testDIBRAutoCropBordersEliminatesEdgeStretchArtifacts() {
+        // GPU (320x240) と CPU (160x80) の両方で画面左右端の横引き伸ばし帯が自動クロップで消えることを検証
+        let sizes: [(w: Int, h: Int, label: String)] = [
+            (320, 240, "GPU"),
+            (160, 80, "CPU")
+        ]
+        for sz in sizes {
+            let w = sz.w
+            let h = sz.h
+            // 全面奥の背景 (d=0.0, 青) で、最左端 2px と最右端 2px だけ赤マーカーを配置
+            var baseRGB = [UInt8](repeating: 0, count: w * h * 3)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let idx = (y * w + x) * 3
+                    if x < 2 || x >= w - 2 {
+                        baseRGB[idx] = 240; baseRGB[idx + 1] = 20; baseRGB[idx + 2] = 20
+                    } else {
+                        baseRGB[idx] = 30; baseRGB[idx + 1] = 120; baseRGB[idx + 2] = 220
+                    }
+                }
+            }
+            let disp = [Float](repeating: 0.0, count: w * h)
+
+            let (leftRGB, rightRGB) = StudioVideoDepthSynthesizer.shared.synthesizeStereoPair(
+                baseRGB: baseRGB,
+                width: w,
+                height: h,
+                disparityMap: disp,
+                depthW: w,
+                depthH: h,
+                targetDisparityPercent: 4.0,
+                depthGamma: 1.0,
+                depthContrast: 0.0,
+                focusRatio: 0.75,
+                useLaMaCleanPlate: false,
+                autoCropBorders: true
+            )
+
+            let midY = h / 2
+            // 自動エッジクロップ有効時は、左目の右端にも右目の左端にも赤マーカーの引き伸ばし帯が残らないこと
+            for x in [0, 1, w - 2, w - 1] {
+                let idx = (midY * w + x) * 3
+                XCTAssertLessThan(leftRGB[idx], 80, "[\(sz.label)] Left eye edge x=\(x) still has border stretch red=\(leftRGB[idx])")
+                XCTAssertGreaterThan(leftRGB[idx + 2], 160, "[\(sz.label)] Left eye edge x=\(x) missing blue=\(leftRGB[idx + 2])")
+                XCTAssertLessThan(rightRGB[idx], 80, "[\(sz.label)] Right eye edge x=\(x) still has border stretch red=\(rightRGB[idx])")
+                XCTAssertGreaterThan(rightRGB[idx + 2], 160, "[\(sz.label)] Right eye edge x=\(x) missing blue=\(rightRGB[idx + 2])")
+            }
+        }
+    }
+
+    func testCleanPlateGeneratorDepthConventionsAndFallback() {
+        let w = 240
+        let h = 120
+        let fgStart = 90
+        let fgEnd = 150
+
+        var baseRGB = [UInt8](repeating: 0, count: w * h * 3)
+        var dispNearIsOne = [Float](repeating: 0.1, count: w * h)
+        var depthNearIsZero = [Float](repeating: 0.9, count: w * h)
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = y * w + x
+                let isFG = (x >= fgStart && x < fgEnd && y >= 20 && y < h - 20)
+                if isFG {
+                    baseRGB[idx * 3] = 230; baseRGB[idx * 3 + 1] = 30; baseRGB[idx * 3 + 2] = 30
+                    dispNearIsOne[idx] = 0.9
+                    depthNearIsZero[idx] = 0.1
+                } else {
+                    baseRGB[idx * 3] = 30; baseRGB[idx * 3 + 1] = 120; baseRGB[idx * 3 + 2] = 220
+                    dispNearIsOne[idx] = 0.1
+                    depthNearIsZero[idx] = 0.9
+                }
+            }
+        }
+
+        StudioCleanPlateGenerator.clearCache()
+
+        // 1. .nearIsOne (ViewStereo 規約: 0.0=奥, 1.0=手前)
+        let resNearOne = StudioCleanPlateGenerator.generate(
+            baseRGB: baseRGB,
+            width: w,
+            height: h,
+            depthMap: dispNearIsOne,
+            depthW: w,
+            depthH: h,
+            options: StudioCleanPlateOptions(useLaMa: false, depthConvention: .nearIsOne)
+        )
+        XCTAssertFalse(resNearOne.usedLaMa)
+        let midIdx = (resNearOne.height / 2) * resNearOne.width + (resNearOne.width / 2)
+        XCTAssertEqual(resNearOne.foregroundMask[midIdx], 255)
+        XCTAssertEqual(resNearOne.holeMask[midIdx], 255)
+        XCTAssertLessThan(resNearOne.backgroundDepth[midIdx], 0.25, ".nearIsOne では背景深度が前景(0.9)より奥側(小さい値)になること")
+        XCTAssertLessThan(resNearOne.backgroundRGB[midIdx * 3], 80)
+        XCTAssertGreaterThan(resNearOne.backgroundRGB[midIdx * 3 + 2], 160)
+
+        // 2. .nearIsZero (DepthStereo / PanorStereo 規約: 0.0=手前, 1.0=奥)
+        let resNearZero = StudioCleanPlateGenerator.generate(
+            baseRGB: baseRGB,
+            width: w,
+            height: h,
+            depthMap: depthNearIsZero,
+            depthW: w,
+            depthH: h,
+            options: StudioCleanPlateOptions(useLaMa: false, depthConvention: .nearIsZero)
+        )
+        XCTAssertFalse(resNearZero.usedLaMa)
+        XCTAssertEqual(resNearZero.foregroundMask[midIdx], 255)
+        XCTAssertEqual(resNearZero.holeMask[midIdx], 255)
+        XCTAssertGreaterThan(resNearZero.backgroundDepth[midIdx], 0.75, ".nearIsZero では背景深度が前景(0.1)より奥側(大きい値)になること")
+        XCTAssertLessThan(resNearZero.backgroundRGB[midIdx * 3], 80)
+        XCTAssertGreaterThan(resNearZero.backgroundRGB[midIdx * 3 + 2], 160)
+
+        // 3. 作業解像度上限チェック（大きな入力でも不要な 4K 配列確保を避けて長辺 512px 以下に収まること）
+        let bigW = 960, bigH = 540
+        let bigRGB = [UInt8](repeating: 100, count: bigW * bigH * 3)
+        let bigDepth = [Float](repeating: 0.8, count: bigW * bigH)
+        let bigRes = StudioCleanPlateGenerator.generate(
+            baseRGB: bigRGB,
+            width: bigW,
+            height: bigH,
+            depthMap: bigDepth,
+            depthW: bigW,
+            depthH: bigH,
+            options: StudioCleanPlateOptions(useLaMa: false, depthConvention: .nearIsZero)
+        )
+        XCTAssertLessThanOrEqual(max(bigRes.width, bigRes.height), 512)
+    }
+
+    func testCleanPlateGeneratorEquirectangularSeamContinuity() {
+        // 2:1 Equirectangular 画像の経度 ±180° 境界（左端 x<24 と右端 x>=232）を跨ぐ前景オブジェクトを検証
+        let w = 256
+        let h = 128
+        var baseRGB = [UInt8](repeating: 0, count: w * h * 3)
+        var depthNearIsZero = [Float](repeating: 0.9, count: w * h)
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = y * w + x
+                let wrapsSeamFG = (x < 24 || x >= w - 24) && (y >= 16 && y < h - 16)
+                if wrapsSeamFG {
+                    // 経度 ±180° を跨ぐ赤い前景柱 (手前 = 0.1)
+                    baseRGB[idx * 3] = 235; baseRGB[idx * 3 + 1] = 25; baseRGB[idx * 3 + 2] = 25
+                    depthNearIsZero[idx] = 0.1
+                } else {
+                    // 周期連続な青緑背景 (奥 = 0.9)
+                    baseRGB[idx * 3] = 35; baseRGB[idx * 3 + 1] = 130; baseRGB[idx * 3 + 2] = 215
+                    depthNearIsZero[idx] = 0.9
+                }
+            }
+        }
+
+        StudioCleanPlateGenerator.clearCache()
+        let res = StudioCleanPlateGenerator.generate(
+            baseRGB: baseRGB,
+            width: w,
+            height: h,
+            depthMap: depthNearIsZero,
+            depthW: w,
+            depthH: h,
+            options: StudioCleanPlateOptions(
+                useLaMa: false,
+                depthConvention: .nearIsZero,
+                isEquirectangular: true,
+                preferredAppFolder: "PanorStereo"
+            )
+        )
+
+        // 1. 中央 360° に正確に切り戻されていること
+        XCTAssertEqual(res.width, w)
+        XCTAssertEqual(res.height, h)
+
+        let midY = h / 2
+        let leftIdx = midY * w + 0
+        let rightIdx = midY * w + (w - 1)
+
+        // 2. 経度 ±180° を跨ぐ前景が両端とも漏れなく検出・除去され、背景深度（奥側 >= 0.75）で補完されていること
+        XCTAssertEqual(res.foregroundMask[leftIdx], 255)
+        XCTAssertEqual(res.foregroundMask[rightIdx], 255)
+        XCTAssertGreaterThan(res.backgroundDepth[leftIdx], 0.75)
+        XCTAssertGreaterThan(res.backgroundDepth[rightIdx], 0.75)
+        XCTAssertLessThan(res.backgroundRGB[leftIdx * 3], 80)
+        XCTAssertGreaterThan(res.backgroundRGB[leftIdx * 3 + 2], 160)
+        XCTAssertLessThan(res.backgroundRGB[rightIdx * 3], 80)
+        XCTAssertGreaterThan(res.backgroundRGB[rightIdx * 3 + 2], 160)
+
+        // 3. 左端 (x=0) と右端 (x=w-1) の RGB・深度が連続一致し、縦の継ぎ目が出ないこと
+        for c in 0..<3 {
+            let diff = abs(Int(res.backgroundRGB[leftIdx * 3 + c]) - Int(res.backgroundRGB[rightIdx * 3 + c]))
+            XCTAssertLessThanOrEqual(diff, 3, "Seam RGB discontinuity on channel \(c): diff=\(diff)")
+        }
+        XCTAssertLessThanOrEqual(abs(res.backgroundDepth[leftIdx] - res.backgroundDepth[rightIdx]), 0.02)
+    }
 }
 
 private final class MockPhotoLibraryBackend: PhotoLibraryDeliveryBackend, @unchecked Sendable {

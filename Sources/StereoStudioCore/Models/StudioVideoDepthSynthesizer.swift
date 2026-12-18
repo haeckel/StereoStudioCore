@@ -787,7 +787,9 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
         targetDisparityPercent: Double = 3.0,
         depthGamma: Double = 1.0,
         depthContrast: Double = 0.0,
-        focusRatio: Double = 0.75
+        focusRatio: Double = 0.75,
+        useLaMaCleanPlate: Bool = true,
+        autoCropBorders: Bool = true
     ) -> (leftRGB: [UInt8], rightRGB: [UInt8]) {
         let count = width * height
         guard baseRGB.count >= count * 3, depthW > 0, depthH > 0 else {
@@ -805,7 +807,9 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
                targetDisparityPercent: targetDisparityPercent,
                depthGamma: depthGamma,
                depthContrast: depthContrast,
-               focusRatio: focusRatio
+               focusRatio: focusRatio,
+               useLaMaCleanPlate: useLaMaCleanPlate,
+               autoCropBorders: autoCropBorders
            ) {
             return gpuResult
         }
@@ -813,57 +817,262 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
         let maxBaselinePx = Float(width) * Float(max(0.2, min(8.0, targetDisparityPercent)) / 100.0)
         let halfBaseline = maxBaselinePx * 0.5
         let focusVal = Float(max(0.0, min(1.0, focusRatio)))
+        let depthScale = max(1.0 as Float, Float(width) / Float(max(1, depthW)))
+        let tauJump = max(0.04 as Float, min(0.14 as Float, 2.0 / max(halfBaseline, 1.0)))
+        let fringeRadius = max(2, min(10, Int(ceil(depthScale * 1.4))))
 
-        var leftRGB = [UInt8](repeating: 0, count: count * 3)
-        var rightRGB = [UInt8](repeating: 0, count: count * 3)
+        let cleanPlate = StudioMetalDIBR.buildCleanPlate(
+            baseRGB: baseRGB,
+            width: width,
+            height: height,
+            disparityMap: disparityMap,
+            depthW: depthW,
+            depthH: depthH,
+            halfBaseline: halfBaseline,
+            depthGamma: depthGamma,
+            depthContrast: depthContrast,
+            useLaMa: useLaMaCleanPlate
+        )
 
-        let fWidth = Float(width)
-        let fHeight = Float(height)
+        // 1. フル解像度深度マップ（RGB ガイド付き 3x3 Joint Bilateral Upsampling + ガンマ・コントラスト）
+        var refinedDepth = [Float](repeating: 0, count: count)
+        let scaleX = Float(width) / Float(depthW)
+        let scaleY = Float(height) / Float(depthH)
+        let invTwoSigmaS2: Float = 1.0 / (2.0 * 1.05 * 1.05)
+        let invTwoSigmaC2: Float = 1.0 / (2.0 * 26.0 * 26.0)
 
         DispatchQueue.concurrentPerform(iterations: height) { y in
-            let v = Float(y) / fHeight
-            let rowBase = y * width * 3
+            let rowOff = y * width
+            let vv = (Float(y) + 0.5) / Float(height)
+            let gy = vv * Float(depthH) - 0.5
+            let cy = max(0, min(depthH - 1, Int(gy.rounded())))
 
             for x in 0..<width {
-                let u = Float(x) / fWidth
-                let d = Self.sampleNormalizedDisparity(
-                    disparityMap: disparityMap,
-                    depthW: depthW,
-                    depthH: depthH,
-                    u: u,
-                    v: v,
-                    depthGamma: depthGamma,
-                    depthContrast: depthContrast
-                )
-                let dispOffset = (d - focusVal) * halfBaseline
+                let cIdx = (rowOff + x) * 3
+                let cr = Float(baseRGB[cIdx])
+                let cg = Float(baseRGB[cIdx + 1])
+                let cb = Float(baseRGB[cIdx + 2])
 
-                let srcXL = Float(x) - dispOffset
-                let srcXR = Float(x) + dispOffset
+                let uu = (Float(x) + 0.5) / Float(width)
+                let gx = uu * Float(depthW) - 0.5
+                let cx = max(0, min(depthW - 1, Int(gx.rounded())))
 
-                let clXL = min(Float(width - 1), max(0.0, srcXL))
-                let ixL0 = Int(clXL)
-                let ixL1 = min(width - 1, ixL0 + 1)
-                let fxL = clXL - Float(ixL0)
-                let lIdx0 = (y * width + ixL0) * 3
-                let lIdx1 = (y * width + ixL1) * 3
-                let dstL = rowBase + x * 3
+                var sumW: Float = 0
+                var sumD: Float = 0
+                for dy in -1...1 {
+                    let sy = max(0, min(depthH - 1, cy + dy))
+                    let dGy = Float(sy) - gy
+                    let refY = max(0, min(height - 1, Int(((Float(sy) + 0.5) * scaleY - 0.5).rounded())))
+                    let refRow = refY * width
+                    let depthRow = sy * depthW
+                    for dx in -1...1 {
+                        let sx = max(0, min(depthW - 1, cx + dx))
+                        let dGx = Float(sx) - gx
+                        let refX = max(0, min(width - 1, Int(((Float(sx) + 0.5) * scaleX - 0.5).rounded())))
+                        let rIdx = (refRow + refX) * 3
+                        let dr = Float(baseRGB[rIdx]) - cr
+                        let dg = Float(baseRGB[rIdx + 1]) - cg
+                        let db = Float(baseRGB[rIdx + 2]) - cb
+                        let colorDist2 = dr * dr + dg * dg + db * db
+                        let spatialDist2 = dGx * dGx + dGy * dGy
+                        let w = expf(-spatialDist2 * invTwoSigmaS2 - colorDist2 * invTwoSigmaC2)
+                        sumW += w
+                        sumD += w * disparityMap[depthRow + sx]
+                    }
+                }
 
-                leftRGB[dstL] = UInt8(clamping: Int(Float(baseRGB[lIdx0]) * (1.0 - fxL) + Float(baseRGB[lIdx1]) * fxL))
-                leftRGB[dstL + 1] = UInt8(clamping: Int(Float(baseRGB[lIdx0 + 1]) * (1.0 - fxL) + Float(baseRGB[lIdx1 + 1]) * fxL))
-                leftRGB[dstL + 2] = UInt8(clamping: Int(Float(baseRGB[lIdx0 + 2]) * (1.0 - fxL) + Float(baseRGB[lIdx1 + 2]) * fxL))
-
-                let clXR = min(Float(width - 1), max(0.0, srcXR))
-                let ixR0 = Int(clXR)
-                let ixR1 = min(width - 1, ixR0 + 1)
-                let fxR = clXR - Float(ixR0)
-                let rIdx0 = (y * width + ixR0) * 3
-                let rIdx1 = (y * width + ixR1) * 3
-                let dstR = rowBase + x * 3
-
-                rightRGB[dstR] = UInt8(clamping: Int(Float(baseRGB[rIdx0]) * (1.0 - fxR) + Float(baseRGB[rIdx1]) * fxR))
-                rightRGB[dstR + 1] = UInt8(clamping: Int(Float(baseRGB[rIdx0 + 1]) * (1.0 - fxR) + Float(baseRGB[rIdx1 + 1]) * fxR))
-                rightRGB[dstR + 2] = UInt8(clamping: Int(Float(baseRGB[rIdx0 + 2]) * (1.0 - fxR) + Float(baseRGB[rIdx1 + 2]) * fxR))
+                var d = sumW > 1e-6 ? (sumD / sumW) : disparityMap[cy * depthW + cx]
+                d = min(1.0, max(0.0, d))
+                if abs(depthGamma - 1.0) > 0.01 {
+                    d = pow(max(0.0001, d), Float(1.0 / max(0.2, depthGamma)))
+                }
+                if abs(depthContrast) > 0.01 {
+                    let s = d * d * (3.0 - 2.0 * d)
+                    d = (1.0 - Float(depthContrast)) * d + Float(depthContrast) * s
+                }
+                refinedDepth[rowOff + x] = min(1.0, max(0.0, d))
             }
+        }
+
+        // 2. 片目分の非破壊 Z-Buffer スプラッティング ＋ クリーンプレート背景合成
+        func synthesizeSingleEye(eyeSign: Float) -> [UInt8] {
+            var outRGB = [UInt8](repeating: 0, count: count * 3)
+            let dirToHole = eyeSign > 0 ? 1 : -1
+            let bgW = cleanPlate.width
+            let bgH = cleanPlate.height
+
+            DispatchQueue.concurrentPerform(iterations: height) { y in
+                let rowOff = y * width
+                var warpedDepth = [Float](repeating: -1.0, count: width)
+
+                // Pass 1: 非破壊 1D スパン Z-Buffer
+                for x in 0..<width {
+                    let d0 = refinedDepth[rowOff + x]
+                    let dL2 = refinedDepth[rowOff + max(0, x - 2)]
+                    let dR2 = refinedDepth[rowOff + min(width - 1, x + 2)]
+                    let span2 = abs(dR2 - dL2)
+                    if span2 > tauJump * 1.2 {
+                        let lo = min(dL2, dR2)
+                        let hi = max(dL2, dR2)
+                        if d0 > lo + 0.15 * span2 && d0 < hi - 0.15 * span2 {
+                            continue
+                        }
+                    }
+
+                    let dst0 = Float(x) + eyeSign * (d0 - focusVal) * halfBaseline
+                    let px0 = Int(dst0.rounded())
+                    if px0 >= 0 && px0 < width && d0 > warpedDepth[px0] {
+                        warpedDepth[px0] = d0
+                    }
+
+                    if x + 1 < width {
+                        let d1 = refinedDepth[rowOff + x + 1]
+                        if abs(d1 - d0) < tauJump * 0.65 {
+                            let dst1 = Float(x + 1) + eyeSign * (d1 - focusVal) * halfBaseline
+                            if dst1 > dst0 {
+                                let startPx = max(0, Int(ceil(dst0)))
+                                let endPx = min(width - 1, Int(floor(dst1)))
+                                if endPx >= startPx && (endPx - startPx) <= 20 {
+                                    let invSpan = 1.0 / max(1e-5, dst1 - dst0)
+                                    for px in startPx...endPx {
+                                        let t = min(1.0, max(0.0, (Float(px) - dst0) * invSpan))
+                                        let dInterp = d0 * (1.0 - t) + d1 * t
+                                        if dInterp > warpedDepth[px] {
+                                            warpedDepth[px] = dInterp
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Pass 2: クリーンプレート背景ワープ ＋ 有効画素の厳密合成
+                let vv = (Float(y) + 0.5) / Float(height)
+                let bgyF = vv * Float(bgH) - 0.5
+                let bgy0 = max(0, min(bgH - 1, Int(floor(bgyF))))
+                let bgy1 = min(bgH - 1, bgy0 + 1)
+                let fyBg = max(0, min(1, bgyF - Float(bgy0)))
+
+                for px in 0..<width {
+                    let uu = (Float(px) + 0.5) / Float(width)
+                    let bgxDF = uu * Float(bgW) - 0.5
+                    let bgxD0 = max(0, min(bgW - 1, Int(floor(bgxDF))))
+                    let bgxD1 = min(bgW - 1, bgxD0 + 1)
+                    let fxBgD = max(0, min(1, bgxDF - Float(bgxD0)))
+                    let dBg00 = cleanPlate.depth[bgy0 * bgW + bgxD0]
+                    let dBg10 = cleanPlate.depth[bgy0 * bgW + bgxD1]
+                    let dBg01 = cleanPlate.depth[bgy1 * bgW + bgxD0]
+                    let dBg11 = cleanPlate.depth[bgy1 * bgW + bgxD1]
+                    let dBg = (dBg00 * (1 - fxBgD) + dBg10 * fxBgD) * (1 - fyBg)
+                            + (dBg01 * (1 - fxBgD) + dBg11 * fxBgD) * fyBg
+
+                    let srcBgX = Float(px) - eyeSign * (dBg - focusVal) * halfBaseline
+                    let bgU = min(1.0, max(0.0, (srcBgX + 0.5) / Float(width)))
+                    let bgxF = bgU * Float(bgW) - 0.5
+                    let bgx0 = max(0, min(bgW - 1, Int(floor(bgxF))))
+                    let bgx1 = min(bgW - 1, bgx0 + 1)
+                    let fxBg = max(0, min(1, bgxF - Float(bgx0)))
+
+                    let i00 = (bgy0 * bgW + bgx0) * 3
+                    let i10 = (bgy0 * bgW + bgx1) * 3
+                    let i01 = (bgy1 * bgW + bgx0) * 3
+                    let i11 = (bgy1 * bgW + bgx1) * 3
+                    let w00 = (1 - fxBg) * (1 - fyBg)
+                    let w10 = fxBg * (1 - fyBg)
+                    let w01 = (1 - fxBg) * fyBg
+                    let w11 = fxBg * fyBg
+                    let cleanR = Float(cleanPlate.rgb[i00]) * w00 + Float(cleanPlate.rgb[i10]) * w10 + Float(cleanPlate.rgb[i01]) * w01 + Float(cleanPlate.rgb[i11]) * w11
+                    let cleanG = Float(cleanPlate.rgb[i00 + 1]) * w00 + Float(cleanPlate.rgb[i10 + 1]) * w10 + Float(cleanPlate.rgb[i01 + 1]) * w01 + Float(cleanPlate.rgb[i11 + 1]) * w11
+                    let cleanB = Float(cleanPlate.rgb[i00 + 2]) * w00 + Float(cleanPlate.rgb[i10 + 2]) * w10 + Float(cleanPlate.rgb[i01 + 2]) * w01 + Float(cleanPlate.rgb[i11 + 2]) * w11
+
+                    let dst = (rowOff + px) * 3
+                    let dOut = warpedDepth[px]
+                    if dOut < 0 {
+                        outRGB[dst] = UInt8(clamping: Int(cleanR.rounded()))
+                        outRGB[dst + 1] = UInt8(clamping: Int(cleanG.rounded()))
+                        outRGB[dst + 2] = UInt8(clamping: Int(cleanB.rounded()))
+                        continue
+                    }
+
+                    let srcX = Float(px) - eyeSign * (dOut - focusVal) * halfBaseline
+                    let clX = min(Float(width - 1), max(0.0, srcX))
+                    let ix0 = Int(clX)
+                    let ix1 = min(width - 1, ix0 + 1)
+                    let fx = clX - Float(ix0)
+                    let s0 = (rowOff + ix0) * 3
+                    let s1 = (rowOff + ix1) * 3
+                    let fgR = Float(baseRGB[s0]) * (1 - fx) + Float(baseRGB[s1]) * fx
+                    let fgG = Float(baseRGB[s0 + 1]) * (1 - fx) + Float(baseRGB[s1 + 1]) * fx
+                    let fgB = Float(baseRGB[s0 + 2]) * (1 - fx) + Float(baseRGB[s1 + 2]) * fx
+
+                    var blendToClean: Float = 0.0
+                    if dOut <= dBg + 0.055 {
+                        var minHoleDist = fringeRadius + 1
+                        for k in 1...fringeRadius {
+                            let nx = px + dirToHole * k
+                            if nx >= 0 && nx < width && warpedDepth[nx] < 0 {
+                                minHoleDist = k
+                                break
+                            }
+                        }
+                        if minHoleDist <= fringeRadius {
+                            let t = Float(minHoleDist - 1) / Float(max(1, fringeRadius))
+                            blendToClean = 1.0 - (t * t * (3.0 - 2.0 * t))
+                        }
+                    }
+
+                    outRGB[dst] = UInt8(clamping: Int((fgR * (1 - blendToClean) + cleanR * blendToClean).rounded()))
+                    outRGB[dst + 1] = UInt8(clamping: Int((fgG * (1 - blendToClean) + cleanG * blendToClean).rounded()))
+                    outRGB[dst + 2] = UInt8(clamping: Int((fgB * (1 - blendToClean) + cleanB * blendToClean).rounded()))
+                }
+            }
+            return outRGB
+        }
+
+        var leftRGB = synthesizeSingleEye(eyeSign: 1.0)
+        var rightRGB = synthesizeSingleEye(eyeSign: -1.0)
+
+        let maxShiftEdge = max(focusVal, 1.0 - focusVal) * halfBaseline
+        let cropX: Float = autoCropBorders ? min(Float(width) * 0.10, ceil(maxShiftEdge) + 2.0) : 0.0
+        let cropY: Float = autoCropBorders ? (cropX * Float(height) / Float(max(1, width))) : 0.0
+        if autoCropBorders && cropX >= 1.0 && Float(width) - 2.0 * cropX >= 16.0 && Float(height) - 2.0 * cropY >= 16.0 {
+            func cropZoom(_ src: [UInt8]) -> [UInt8] {
+                var dst = [UInt8](repeating: 0, count: count * 3)
+                let denomX = Float(max(1, width - 1))
+                let denomY = Float(max(1, height - 1))
+                let innerW = max(1.0 as Float, Float(width - 1) - 2.0 * cropX)
+                let innerH = max(1.0 as Float, Float(height - 1) - 2.0 * cropY)
+                DispatchQueue.concurrentPerform(iterations: height) { y in
+                    let sy = cropY + (Float(y) / denomY) * innerH
+                    let y0 = max(0, min(height - 1, Int(floor(sy))))
+                    let y1 = min(height - 1, y0 + 1)
+                    let fy = sy - Float(y0)
+                    let dRow = y * width * 3
+                    for x in 0..<width {
+                        let sx = cropX + (Float(x) / denomX) * innerW
+                        let x0 = max(0, min(width - 1, Int(floor(sx))))
+                        let x1 = min(width - 1, x0 + 1)
+                        let fx = sx - Float(x0)
+                        let i00 = (y0 * width + x0) * 3
+                        let i10 = (y0 * width + x1) * 3
+                        let i01 = (y1 * width + x0) * 3
+                        let i11 = (y1 * width + x1) * 3
+                        let w00 = (1 - fx) * (1 - fy)
+                        let w10 = fx * (1 - fy)
+                        let w01 = (1 - fx) * fy
+                        let w11 = fx * fy
+                        let dIdx = dRow + x * 3
+                        for c in 0..<3 {
+                            let val = Float(src[i00 + c]) * w00 + Float(src[i10 + c]) * w10 + Float(src[i01 + c]) * w01 + Float(src[i11 + c]) * w11
+                            dst[dIdx + c] = UInt8(clamping: Int(val.rounded()))
+                        }
+                    }
+                }
+                return dst
+            }
+            leftRGB = cropZoom(leftRGB)
+            rightRGB = cropZoom(rightRGB)
         }
 
         return (leftRGB, rightRGB)
