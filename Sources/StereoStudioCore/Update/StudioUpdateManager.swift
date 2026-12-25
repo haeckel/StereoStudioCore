@@ -68,7 +68,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.ViewStereo",
         updateJsonURL: URL(string: "https://viewstereo.p-media.jp/update.json")!,
         websiteURL: URL(string: "https://viewstereo.p-media.jp")!,
-        fallbackVersion: "0.3.4",
+        fallbackVersion: "0.4.1",
         skippedVersionDefaultsKey: "ViewStereo_SkippedVersion",
         defaultDMGFileName: "ViewStereo.dmg"
     )
