@@ -1,15 +1,20 @@
 import Foundation
 
-/// Stereo Studio シリーズ（PanorStereo / DepthStereo / SplatStereo / ViewStereo）間で
+/// Stereo Studio シリーズ（PanorStereo / DepthStereo / SplatStereo / ViewStereo / 2DtoStereo）間で
 /// ダウンロード済み Core ML モデルや AI アセットを安全に自動探索・共有するためのロケータ。
 public enum StudioModelLocator {
+    /// 全シリーズアプリ共通の新規ダウンロード既定保存先フォルダ名 (`~/Library/Application Support/StereoStudio/Models/`)
+    public static let sharedModelsFolderName: String = "StereoStudio"
+
     /// 標準で検索対象とするシリーズアプリの Application Support フォルダ名一覧
+    /// 共通フォルダ（`StereoStudio`）を最優先とし、既存 5 アプリ固有フォルダを後方互換フォールバックとして保持する。
     public static let defaultSeriesAppFolders: [String] = [
+        "StereoStudio",
         "PanorStereo",
         "DepthStereo",
         "SplatStereo",
         "ViewStereo",
-        "StereoStudio"
+        "2DtoStereo"
     ]
 
     /// レガシーアプリ互換のための末尾フォールバックフォルダ名
@@ -39,7 +44,9 @@ public enum StudioModelLocator {
             ?? fileManager.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
     }
 
-    /// 検索優先順位に従って候補 Application Support フォルダリストを構築する
+    /// 検索優先順位に従って候補 Application Support フォルダリストを構築する。
+    /// `includeSeriesFolders == true` の場合は共通フォルダ（`StereoStudio`）を最優先とし、
+    /// 続いてホストアプリ固有フォルダおよび既存シリーズ他アプリを後方互換フォールバック順に探索する。
     public static func candidateFolders(
         preferredAppFolder: String,
         additionalFolders: [String] = [],
@@ -53,6 +60,9 @@ public enum StudioModelLocator {
             ordered.append(trimmed)
         }
 
+        if includeSeriesFolders {
+            appendUnique(sharedModelsFolderName)
+        }
         appendUnique(preferredAppFolder)
         for extra in additionalFolders {
             appendUnique(extra)
@@ -137,7 +147,23 @@ public enum StudioModelLocator {
         return nil
     }
 
-    /// 新規ダウンロード・保存先となる、ホストアプリ固有のサブディレクトリ URL を返す
+    /// 全シリーズアプリ共通の新規ダウンロード既定保存先ディレクトリ (`~/Library/Application Support/StereoStudio/Models`) を返す
+    public static func sharedModelsDirectory(
+        subpath: String = "Models",
+        createIfMissing: Bool = true,
+        overrideAppSupportBaseURL: URL? = nil,
+        fileManager: FileManager = .default
+    ) -> URL {
+        preferredStorageDirectory(
+            appFolder: sharedModelsFolderName,
+            subpath: subpath,
+            createIfMissing: createIfMissing,
+            overrideAppSupportBaseURL: overrideAppSupportBaseURL,
+            fileManager: fileManager
+        )
+    }
+
+    /// 指定したアプリフォルダ配下の保存先サブディレクトリ URL を返す
     public static func preferredStorageDirectory(
         appFolder: String,
         subpath: String = "Models",

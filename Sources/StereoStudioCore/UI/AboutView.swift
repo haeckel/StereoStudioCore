@@ -90,6 +90,21 @@ public struct AboutBrandInfo {
         windowWidth: 520,
         windowHeight: 380
     )
+
+    public static let twoDToStereo = AboutBrandInfo(
+        prefixTitle: "2Dto",
+        suffixTitle: "Stereo",
+        badgeLetter: "2",
+        subtitleKey: nil,
+        engineTagline: "2D Photo & Video to Stereoscopic 3D / Spatial Media Studio",
+        fallbackVersion: "0.1.1",
+        fallbackBuild: "1",
+        websiteURL: URL(string: "https://2dtostereo.p-media.jp/"),
+        websiteLabel: "2dtostereo.p-media.jp",
+        copyrightText: "© 2026 StereoStudio Labs / P-Media. All rights reserved.",
+        windowWidth: 540,
+        windowHeight: 390
+    )
 }
 
 // MARK: - Premium About View

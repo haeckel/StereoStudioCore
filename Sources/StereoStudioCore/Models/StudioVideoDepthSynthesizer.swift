@@ -31,7 +31,7 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
 
     // MARK: - Memory Management
 
-    /// キャッシュ中の Core ML モデルをメモリから解放する
+    /// キャッシュ中の Core ML 深度モデルおよび LaMa クリーンプレートモデルをメモリから一括解放する
     public func releaseCachedModels() {
         stateLock.lock()
         cachedModel = nil
@@ -39,6 +39,7 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
         loadedModelURL = nil
         loadedComputeUnits = nil
         stateLock.unlock()
+        StudioCleanPlateGenerator.releaseCachedModel()
     }
 
     // MARK: - Model Resolution

@@ -51,8 +51,7 @@ public final class StudioDepthModelDownloader: NSObject, ObservableObject, URLSe
         bytesFromFinishedFiles = 0
         errorMessage = nil
 
-        let targetRoot = StudioModelLocator.preferredStorageDirectory(
-            appFolder: appFolder,
+        let targetRoot = StudioModelLocator.sharedModelsDirectory(
             subpath: "Models",
             createIfMissing: true
         )

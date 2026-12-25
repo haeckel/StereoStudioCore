@@ -12,8 +12,19 @@ public enum StudioAppTarget: String, Codable, CaseIterable {
     case splatstereo
     case depthstereo
     case panorstereo
+    case twoDToStereo = "twodtostereo"
 
     public var urlScheme: String { rawValue }
+
+    public var bundleIdentifier: String {
+        switch self {
+        case .viewstereo: return "jp.p-media.ViewStereo"
+        case .splatstereo: return "jp.p-media.SplatStereo"
+        case .depthstereo: return "jp.p-media.DepthStereo"
+        case .panorstereo: return "jp.p-media.PanorStereo"
+        case .twoDToStereo: return "jp.p-media.2DtoStereo"
+        }
+    }
 
     public var displayName: String {
         switch self {
@@ -21,6 +32,7 @@ public enum StudioAppTarget: String, Codable, CaseIterable {
         case .splatstereo: return "SplatStereo"
         case .depthstereo: return "DepthStereo"
         case .panorstereo: return "PanorStereo"
+        case .twoDToStereo: return "2DtoStereo"
         }
     }
 
@@ -30,17 +42,23 @@ public enum StudioAppTarget: String, Codable, CaseIterable {
         case .splatstereo: return URL(string: "https://splatstereo.p-media.jp/")!
         case .depthstereo: return URL(string: "https://depthstereo.p-media.jp/")!
         case .panorstereo: return URL(string: "https://panorstereo.p-media.jp/")!
+        case .twoDToStereo: return URL(string: "https://2dtostereo.p-media.jp/")!
         }
     }
 
     /// 各アプリが標準で期待する深度・視差マップの向き
     public var preferredDepthConvention: StudioDepthConvention {
         switch self {
-        case .viewstereo, .splatstereo:
+        case .viewstereo, .splatstereo, .twoDToStereo:
             return .disparityNearHigh
         case .depthstereo, .panorstereo:
             return .depthNearLow
         }
+    }
+
+    /// 自アプリを除いた送信先アプリ一覧を返す
+    public static func otherApps(excluding selfTarget: StudioAppTarget) -> [StudioAppTarget] {
+        allCases.filter { $0 != selfTarget }
     }
 }
 

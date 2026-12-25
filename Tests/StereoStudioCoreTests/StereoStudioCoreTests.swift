@@ -1069,6 +1069,152 @@ final class StereoStudioCoreTests: XCTestCase {
         }
         XCTAssertLessThanOrEqual(abs(res.backgroundDepth[leftIdx] - res.backgroundDepth[rightIdx]), 0.02)
     }
+
+    // MARK: - Phase 1: 5-App Unified Infrastructure Tests
+
+    func testModelLocatorIncludes2DtoStereoBidirectionalSharing() throws {
+        let fm = FileManager.default
+        let tmpBase = fm.temporaryDirectory.appendingPathComponent("StudioModelLocator2DS-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpBase, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpBase) }
+
+        XCTAssertTrue(StudioModelLocator.defaultSeriesAppFolders.contains("2DtoStereo"))
+        XCTAssertEqual(StudioModelLocator.defaultSeriesAppFolders.first, StudioModelLocator.sharedModelsFolderName)
+
+        // 1. 2DtoStereo 側に配置されたモデルを他の 4 アプリすべてから自動検出できること
+        let t2sDir = tmpBase.appendingPathComponent("2DtoStereo/Models", isDirectory: true)
+        try fm.createDirectory(at: t2sDir, withIntermediateDirectories: true)
+        let t2sModel = t2sDir.appendingPathComponent("depthpro2-s_w4.mlpackage")
+        try Data([0xAA, 0xBB]).write(to: t2sModel)
+
+        for app in ["ViewStereo", "DepthStereo", "PanorStereo", "SplatStereo"] {
+            let hit = StudioModelLocator.locateExistingItem(
+                relativeSubpath: "Models/depthpro2-s_w4.mlpackage",
+                preferredAppFolder: app,
+                overrideAppSupportBaseURL: tmpBase
+            )
+            XCTAssertEqual(hit?.url.path, t2sModel.path, "\(app) should locate model stored in 2DtoStereo")
+            XCTAssertEqual(hit?.ownerFolder, "2DtoStereo")
+        }
+
+        // 2. 逆に ViewStereo 側に配置されたモデルを 2DtoStereo から自動検出できること
+        let vsDir = tmpBase.appendingPathComponent("ViewStereo/Models", isDirectory: true)
+        try fm.createDirectory(at: vsDir, withIntermediateDirectories: true)
+        let vsModel = vsDir.appendingPathComponent("LaMa.mlmodelc")
+        try Data([0xCC, 0xDD]).write(to: vsModel)
+
+        let reverseHit = StudioModelLocator.locateExistingItem(
+            relativeSubpath: "Models/LaMa.mlmodelc",
+            preferredAppFolder: "2DtoStereo",
+            overrideAppSupportBaseURL: tmpBase
+        )
+        XCTAssertEqual(reverseHit?.url.path, vsModel.path)
+        XCTAssertEqual(reverseHit?.ownerFolder, "ViewStereo")
+    }
+
+    func testModelLocatorPrioritizesSharedFolderWithLegacyAppFallback() throws {
+        let fm = FileManager.default
+        let tmpBase = fm.temporaryDirectory.appendingPathComponent("StudioModelLocatorShared-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpBase, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpBase) }
+
+        // 新規ダウンロード既定保存先が共通フォルダ <base>/StereoStudio/Models であること
+        let sharedDir = StudioModelLocator.sharedModelsDirectory(
+            subpath: "Models",
+            createIfMissing: true,
+            overrideAppSupportBaseURL: tmpBase
+        )
+        XCTAssertEqual(sharedDir.path, tmpBase.appendingPathComponent("StereoStudio/Models").path)
+        XCTAssertTrue(fm.fileExists(atPath: sharedDir.path))
+        XCTAssertEqual(
+            StudioDepthEngine.defaultModelsDirectory.lastPathComponent,
+            "Models"
+        )
+        XCTAssertEqual(
+            StudioDepthEngine.defaultModelsDirectory.deletingLastPathComponent().lastPathComponent,
+            "StereoStudio"
+        )
+
+        // 旧アプリ固有フォルダ（DepthStereo）にのみ存在する場合は後方互換フォールバックで検出
+        let legacyDir = tmpBase.appendingPathComponent("DepthStereo/Models", isDirectory: true)
+        try fm.createDirectory(at: legacyDir, withIntermediateDirectories: true)
+        let legacyModel = legacyDir.appendingPathComponent("DepthAnythingV2SmallF16.mlpackage")
+        try Data([1, 2]).write(to: legacyModel)
+
+        let fallbackHit = StudioModelLocator.locateExistingItem(
+            relativeSubpath: "Models/DepthAnythingV2SmallF16.mlpackage",
+            preferredAppFolder: "2DtoStereo",
+            overrideAppSupportBaseURL: tmpBase
+        )
+        XCTAssertEqual(fallbackHit?.url.path, legacyModel.path)
+        XCTAssertEqual(fallbackHit?.ownerFolder, "DepthStereo")
+
+        // 共通フォルダ StereoStudio/Models にも配置された場合、どのアプリから参照しても共通フォルダが最優先になること
+        let sharedModel = sharedDir.appendingPathComponent("DepthAnythingV2SmallF16.mlpackage")
+        try Data([3, 4]).write(to: sharedModel)
+
+        for app in ["DepthStereo", "2DtoStereo", "ViewStereo", "PanorStereo", "SplatStereo"] {
+            let sharedHit = StudioModelLocator.locateExistingItem(
+                relativeSubpath: "Models/DepthAnythingV2SmallF16.mlpackage",
+                preferredAppFolder: app,
+                overrideAppSupportBaseURL: tmpBase
+            )
+            XCTAssertEqual(sharedHit?.url.path, sharedModel.path, "\(app) should prioritize shared StereoStudio folder")
+            XCTAssertEqual(sharedHit?.ownerFolder, "StereoStudio")
+        }
+    }
+
+    func testStudioAppTargetTwoDToStereoAndHandoff() {
+        let target = StudioAppTarget.twoDToStereo
+        XCTAssertEqual(target.rawValue, "twodtostereo")
+        XCTAssertEqual(target.urlScheme, "twodtostereo")
+        XCTAssertEqual(target.bundleIdentifier, "jp.p-media.2DtoStereo")
+        XCTAssertEqual(target.displayName, "2DtoStereo")
+        XCTAssertEqual(target.officialURL.absoluteString, "https://2dtostereo.p-media.jp/")
+        XCTAssertEqual(target.preferredDepthConvention, .disparityNearHigh)
+
+        let others = StudioAppTarget.otherApps(excluding: .twoDToStereo)
+        XCTAssertEqual(others.count, 4)
+        XCTAssertFalse(others.contains(.twoDToStereo))
+        XCTAssertTrue(others.contains(.viewstereo))
+        XCTAssertTrue(others.contains(.splatstereo))
+        XCTAssertTrue(others.contains(.depthstereo))
+        XCTAssertTrue(others.contains(.panorstereo))
+
+        let uuid = UUID().uuidString
+        guard let url = StudioHandoffManager.handoffURL(for: .twoDToStereo, id: uuid) else {
+            return XCTFail("Failed to build handoff URL for 2DtoStereo")
+        }
+        XCTAssertEqual(url.scheme, "twodtostereo")
+        XCTAssertEqual(StudioHandoffManager.parseHandoffID(from: url), uuid)
+    }
+
+    func testTwoDToStereoBrandAndUpdateConfig() {
+        let about = AboutBrandInfo.twoDToStereo
+        XCTAssertEqual(about.prefixTitle, "2Dto")
+        XCTAssertEqual(about.suffixTitle, "Stereo")
+        XCTAssertEqual(about.websiteURL?.absoluteString, "https://2dtostereo.p-media.jp/")
+
+        let update = StudioUpdateBrandConfig.twoDToStereo
+        XCTAssertEqual(update.appName, "2DtoStereo")
+        XCTAssertEqual(update.bundleIdentifier, "jp.p-media.2DtoStereo")
+        XCTAssertEqual(update.updateJsonURL.absoluteString, "https://2dtostereo.p-media.jp/update.json")
+        XCTAssertEqual(update.defaultDMGFileName, "2DtoStereo.dmg")
+    }
+
+    func testCleanPlateGeneratorReleaseCachedModelIsThreadSafe() {
+        let group = DispatchGroup()
+        for _ in 0..<8 {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                StudioCleanPlateGenerator.releaseCachedModel()
+                StudioVideoDepthSynthesizer.shared.releaseCachedModels()
+                group.leave()
+            }
+        }
+        XCTAssertEqual(group.wait(timeout: .now() + 5.0), .success)
+        XCTAssertFalse(StudioCleanPlateGenerator.hasCachedLaMaModel)
+    }
 }
 
 private final class MockPhotoLibraryBackend: PhotoLibraryDeliveryBackend, @unchecked Sendable {

@@ -73,9 +73,21 @@ public struct StudioUpdateBrandConfig {
         defaultDMGFileName: "ViewStereo.dmg"
     )
 
+    public static let twoDToStereo = StudioUpdateBrandConfig(
+        appName: "2DtoStereo",
+        bundleIdentifier: "jp.p-media.2DtoStereo",
+        updateJsonURL: URL(string: "https://2dtostereo.p-media.jp/update.json")!,
+        websiteURL: URL(string: "https://2dtostereo.p-media.jp")!,
+        fallbackVersion: "0.1.1",
+        skippedVersionDefaultsKey: "2DtoStereo_SkippedVersion",
+        defaultDMGFileName: "2DtoStereo.dmg"
+    )
+
     /// 現在のメインバンドルIDからデフォルトのブランド設定を推測する
     public static func defaultForMainBundle() -> StudioUpdateBrandConfig {
         switch Bundle.main.bundleIdentifier {
+        case twoDToStereo.bundleIdentifier:
+            return .twoDToStereo
         case viewStereo.bundleIdentifier:
             return .viewStereo
         case depthStereo.bundleIdentifier:

@@ -242,9 +242,15 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
 
     // MARK: - Series-Wide Model Discovery
 
-    /// 該当ホストアプリのデフォルトモデル保存ディレクトリ (`~/Library/Application Support/<appFolder>/Models`)
+    /// 全シリーズ共通のデフォルトモデル保存ディレクトリ (`~/Library/Application Support/StereoStudio/Models`)
+    public static var defaultModelsDirectory: URL {
+        StudioModelLocator.sharedModelsDirectory(subpath: "Models", createIfMissing: false)
+    }
+
+    /// 互換維持用: 新規ダウンロードの既定保存先（全シリーズ共通 `~/Library/Application Support/StereoStudio/Models`）を返す
     public static func defaultModelsDirectory(forAppFolder appFolder: String) -> URL {
-        StudioModelLocator.preferredStorageDirectory(appFolder: appFolder, subpath: "Models", createIfMissing: false)
+        _ = appFolder
+        return StudioModelLocator.sharedModelsDirectory(subpath: "Models", createIfMissing: false)
     }
 
     /// ホストアプリおよび Stereo Studio シリーズ他アプリの `Models/` からインストール済みモデルを探索する

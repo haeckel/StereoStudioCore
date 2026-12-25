@@ -102,6 +102,17 @@ public final class StudioCleanPlateGenerator: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// キャッシュ済みの LaMa Core ML モデルおよびクリーンプレート結果を即座に解放する（スレッドセーフ）
+    public static func releaseCachedModel() {
+        clearCache(releaseModel: true)
+    }
+
+    internal static var hasCachedLaMaModel: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return cachedLaMaModel != nil
+    }
+
     private static func resolveLaMaModel(preferredAppFolder: String) -> MLModel? {
         lock.lock()
         if let m = cachedLaMaModel {
