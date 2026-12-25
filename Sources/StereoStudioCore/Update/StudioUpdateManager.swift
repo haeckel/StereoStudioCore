@@ -78,7 +78,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.2DtoStereo",
         updateJsonURL: URL(string: "https://2dtostereo.p-media.jp/update.json")!,
         websiteURL: URL(string: "https://2dtostereo.p-media.jp")!,
-        fallbackVersion: "0.2.0",
+        fallbackVersion: "0.2.1",
         skippedVersionDefaultsKey: "2DtoStereo_SkippedVersion",
         defaultDMGFileName: "2DtoStereo.dmg"
     )
