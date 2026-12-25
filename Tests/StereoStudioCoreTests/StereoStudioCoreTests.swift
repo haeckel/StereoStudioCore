@@ -1215,6 +1215,103 @@ final class StereoStudioCoreTests: XCTestCase {
         XCTAssertEqual(group.wait(timeout: .now() + 5.0), .success)
         XCTAssertFalse(StudioCleanPlateGenerator.hasCachedLaMaModel)
     }
+
+    // MARK: - Phase 2a: StudioAuxiliaryModel & Verified Downloader Tests
+
+    func testAuxiliaryModelCatalogAndDiscoveryAndRemoval() throws {
+        let fm = FileManager.default
+        let tmpBase = fm.temporaryDirectory.appendingPathComponent("StudioAuxCatalog-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpBase, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpBase) }
+
+        // 全 3 モデル（DDColor Large / DDColor Tiny / LaMa）がカタログ定義されていること
+        XCTAssertEqual(StudioAuxiliaryModel.allCases.count, 3)
+        XCTAssertEqual(StudioAuxiliaryModel.ddColorLarge.primaryPackageName, "StereoColorizer.mlpackage")
+        XCTAssertEqual(StudioAuxiliaryModel.ddColorTiny.primaryPackageName, "DDColor_Tiny.mlpackage")
+        XCTAssertEqual(StudioAuxiliaryModel.lamaInpaint.primaryPackageName, "LaMa.mlpackage")
+
+        if case .directZip(let url, let sha, let bytes) = StudioAuxiliaryModel.ddColorLarge.downloadSource {
+            XCTAssertTrue(url.absoluteString.contains("github.com/haeckel/StereoStudio-Models/releases/download/ddcolor-large-v1"))
+            XCTAssertEqual(sha.count, 64)
+            XCTAssertGreaterThan(bytes, 100_000_000)
+        } else {
+            XCTFail("ddColorLarge must use directZip GitHub Releases source")
+        }
+
+        // 未導入時は false
+        XCTAssertFalse(StudioAuxiliaryModel.ddColorLarge.isInstalled(preferredAppFolder: "2DtoStereo", overrideAppSupportBaseURL: tmpBase))
+
+        // DepthStereo 旧フォルダの DDColor_Tiny を 2DtoStereo から共有検出できること
+        let legacyTiny = tmpBase.appendingPathComponent("DepthStereo/Models/DDColor_Tiny.mlpackage", isDirectory: true)
+        try fm.createDirectory(at: legacyTiny, withIntermediateDirectories: true)
+        let tinyHit = StudioAuxiliaryModel.ddColorTiny.locateInstalledModel(preferredAppFolder: "2DtoStereo", overrideAppSupportBaseURL: tmpBase)
+        XCTAssertEqual(tinyHit?.url.path, legacyTiny.path)
+        XCTAssertEqual(tinyHit?.ownerFolder, "DepthStereo")
+
+        // 1 クリック削除で共有/旧フォルダから安全に除去されること
+        let removed = try StudioAuxiliaryModel.ddColorTiny.removeInstalledModels(preferredAppFolder: "2DtoStereo", overrideAppSupportBaseURL: tmpBase)
+        XCTAssertEqual(removed.count, 1)
+        XCTAssertFalse(StudioAuxiliaryModel.ddColorTiny.isInstalled(preferredAppFolder: "2DtoStereo", overrideAppSupportBaseURL: tmpBase))
+    }
+
+    func testAuxiliaryDownloaderVerifiesSHA256AndRejectsCorruptedZipCleanly() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("StudioAuxZipTest-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        // ダミーの StereoColorizer.mlpackage を作成して ditto で ZIP 化
+        let srcPkg = tmpRoot.appendingPathComponent("StereoColorizer.mlpackage", isDirectory: true)
+        try fm.createDirectory(at: srcPkg, withIntermediateDirectories: true)
+        try Data("manifest-test".utf8).write(to: srcPkg.appendingPathComponent("Manifest.json"))
+
+        let goodZip = tmpRoot.appendingPathComponent("good.zip")
+        let dittoProc = Process()
+        dittoProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+        dittoProc.arguments = ["-c", "-k", "--keepParent", srcPkg.path, goodZip.path]
+        try dittoProc.run()
+        dittoProc.waitUntilExit()
+        XCTAssertEqual(dittoProc.terminationStatus, 0)
+
+        let expectedSHA = try StudioAuxiliaryModelDownloader.computeSHA256(of: goodZip)
+        XCTAssertEqual(expectedSHA.count, 64)
+
+        let destRoot = tmpRoot.appendingPathComponent("StereoStudio/Models", isDirectory: true)
+
+        // 1. SHA-256 不一致時は sha256Mismatch を投げ、ZIP を破棄し、共有フォルダを汚染しないこと
+        let badZip = tmpRoot.appendingPathComponent("bad.zip")
+        try fm.copyItem(at: goodZip, to: badZip)
+        let wrongSHA = String(repeating: "0", count: 64)
+        XCTAssertThrowsError(
+            try StudioAuxiliaryModelDownloader.installVerifiedZipArchive(
+                zipURL: badZip,
+                expectedSHA256: wrongSHA,
+                targetPackageName: "StereoColorizer.mlpackage",
+                destinationRoot: destRoot,
+                removeSourceZipOnFinish: true
+            )
+        ) { err in
+            guard case StudioAuxiliaryDownloadError.sha256Mismatch(let exp, let act) = err else {
+                return XCTFail("Expected sha256Mismatch, got \(err)")
+            }
+            XCTAssertEqual(exp, wrongSHA)
+            XCTAssertEqual(act, expectedSHA)
+        }
+        XCTAssertFalse(fm.fileExists(atPath: badZip.path), "Corrupted temp ZIP must be deleted on mismatch")
+        XCTAssertFalse(fm.fileExists(atPath: destRoot.appendingPathComponent("StereoColorizer.mlpackage").path), "Destination must remain clean on mismatch")
+
+        // 2. 正しい SHA-256 のときは検証→展開→共有フォルダへ原子配置されること
+        let installedURL = try StudioAuxiliaryModelDownloader.installVerifiedZipArchive(
+            zipURL: goodZip,
+            expectedSHA256: expectedSHA,
+            targetPackageName: "StereoColorizer.mlpackage",
+            destinationRoot: destRoot,
+            removeSourceZipOnFinish: true
+        )
+        XCTAssertEqual(installedURL.path, destRoot.appendingPathComponent("StereoColorizer.mlpackage").path)
+        XCTAssertTrue(fm.fileExists(atPath: installedURL.appendingPathComponent("Manifest.json").path))
+        XCTAssertFalse(fm.fileExists(atPath: goodZip.path), "Temp ZIP must be cleaned up after install")
+    }
 }
 
 private final class MockPhotoLibraryBackend: PhotoLibraryDeliveryBackend, @unchecked Sendable {
