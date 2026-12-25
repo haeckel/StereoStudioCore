@@ -38,7 +38,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.PanorStereo",
         updateJsonURL: URL(string: "https://panorstereo.p-media.jp/update.json")!,
         websiteURL: URL(string: "https://panorstereo.p-media.jp")!,
-        fallbackVersion: "0.4.6",
+        fallbackVersion: "0.5.0",
         skippedVersionDefaultsKey: "PanorStereo_SkippedVersion",
         defaultDMGFileName: "PanorStereo.dmg"
     )
@@ -48,7 +48,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.DepthStereo",
         updateJsonURL: URL(string: "https://depthstereo.p-media.jp/update.json")!,
         websiteURL: URL(string: "https://depthstereo.p-media.jp")!,
-        fallbackVersion: "0.3.4",
+        fallbackVersion: "0.4.0",
         skippedVersionDefaultsKey: "DepthStereo_SkippedVersion",
         defaultDMGFileName: "DepthStereo.dmg"
     )
@@ -58,7 +58,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.SplatStereo",
         updateJsonURL: URL(string: "https://splatstereo.p-media.jp/update.json")!,
         websiteURL: URL(string: "https://splatstereo.p-media.jp")!,
-        fallbackVersion: "2.2.5",
+        fallbackVersion: "2.3.0",
         skippedVersionDefaultsKey: "SplatStereo_SkippedVersion",
         defaultDMGFileName: "SplatStereo.dmg"
     )
@@ -68,7 +68,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.ViewStereo",
         updateJsonURL: URL(string: "https://viewstereo.p-media.jp/update.json")!,
         websiteURL: URL(string: "https://viewstereo.p-media.jp")!,
-        fallbackVersion: "0.4.1",
+        fallbackVersion: "0.5.0",
         skippedVersionDefaultsKey: "ViewStereo_SkippedVersion",
         defaultDMGFileName: "ViewStereo.dmg"
     )
@@ -78,7 +78,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.2DtoStereo",
         updateJsonURL: URL(string: "https://2dtostereo.p-media.jp/update.json")!,
         websiteURL: URL(string: "https://2dtostereo.p-media.jp")!,
-        fallbackVersion: "0.1.2",
+        fallbackVersion: "0.2.0",
         skippedVersionDefaultsKey: "2DtoStereo_SkippedVersion",
         defaultDMGFileName: "2DtoStereo.dmg"
     )
