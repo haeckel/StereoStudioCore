@@ -1312,6 +1312,57 @@ final class StereoStudioCoreTests: XCTestCase {
         XCTAssertTrue(fm.fileExists(atPath: installedURL.appendingPathComponent("Manifest.json").path))
         XCTAssertFalse(fm.fileExists(atPath: goodZip.path), "Temp ZIP must be cleaned up after install")
     }
+
+    func testStudioDocumentationSupportLanguageAndManualURLs() throws {
+        // 1. 優先UI言語判定（en-JP のような英語UI＋日本地域でも正しく false になること）
+        XCTAssertTrue(StudioDocumentationSupport.prefersJapanese(preferredLanguages: ["ja-JP", "en-US"]))
+        XCTAssertTrue(StudioDocumentationSupport.prefersJapanese(preferredLanguages: ["ja"]))
+        XCTAssertFalse(StudioDocumentationSupport.prefersJapanese(preferredLanguages: ["en-JP", "ja-JP"]))
+        XCTAssertFalse(StudioDocumentationSupport.prefersJapanese(preferredLanguages: ["en-US"]))
+        XCTAssertTrue(StudioDocumentationSupport.prefersJapanese(preferredLanguages: []))
+
+        // 2. 全5アプリ × 日英（10通り）の公式オンラインマニュアルURL解決
+        let cases: [(String, String)] = [
+            ("ViewStereo", "viewstereo"),
+            ("2DtoStereo", "2dtostereo"),
+            ("TwoDToStereo", "2dtostereo"),
+            ("SplatStereo", "splatstereo"),
+            ("DepthStereo", "depthstereo"),
+            ("PanorStereo", "panorstereo")
+        ]
+        for (appName, subdomain) in cases {
+            XCTAssertEqual(
+                StudioDocumentationSupport.onlineManualURL(forAppName: appName, isJapanese: true)?.absoluteString,
+                "https://\(subdomain).p-media.jp/docs.html?lang=ja"
+            )
+            XCTAssertEqual(
+                StudioDocumentationSupport.onlineManualURL(forAppName: appName, isJapanese: false)?.absoluteString,
+                "https://\(subdomain).p-media.jp/docs_en.html?lang=en"
+            )
+        }
+        XCTAssertNil(StudioDocumentationSupport.onlineManualURL(forAppName: "UnknownApp", isJapanese: true))
+
+        // 3. SwiftPM サブバンドルからの help_ja.html / help_en.html 解決
+        let fm = FileManager.default
+        let tmpBundleDir = fm.temporaryDirectory.appendingPathComponent("DocSupportTest-\(UUID().uuidString).bundle", isDirectory: true)
+        try fm.createDirectory(at: tmpBundleDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpBundleDir) }
+
+        let jaHTML = tmpBundleDir.appendingPathComponent("help_ja.html")
+        let enHTML = tmpBundleDir.appendingPathComponent("help_en.html")
+        try Data("<html>ja</html>".utf8).write(to: jaHTML)
+        try Data("<html>en</html>".utf8).write(to: enHTML)
+
+        let customBundle = try XCTUnwrap(Bundle(url: tmpBundleDir))
+        XCTAssertEqual(
+            StudioDocumentationSupport.resolveHelpFileURL(helpFileName: "help_ja", preferredBundle: customBundle)?.standardizedFileURL,
+            jaHTML.standardizedFileURL
+        )
+        XCTAssertEqual(
+            StudioDocumentationSupport.resolveHelpFileURL(helpFileName: "help_en", preferredBundle: customBundle)?.standardizedFileURL,
+            enHTML.standardizedFileURL
+        )
+    }
 }
 
 private final class MockPhotoLibraryBackend: PhotoLibraryDeliveryBackend, @unchecked Sendable {
