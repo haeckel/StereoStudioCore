@@ -50,11 +50,12 @@ public final class StudioRAFTFlowEngine: @unchecked Sendable {
         }
     }
 
-    /// キャッシュ中の Core ML 4 モジュールをメモリから同期解放する（常駐メモリ 0 MB へリセット）
+    /// キャッシュ中の Core ML 4 モジュールおよび Re-baselining スクラッチバッファをメモリから同期解放する（常駐メモリ 0 MB へリセット）
     public func releaseCachedModels() {
         inferenceLock.lock()
         cachedBundle = nil
         inferenceLock.unlock()
+        StudioRAFTRebaseliner.releaseCachedBuffers()
     }
 
     /// テスト・診断用: 現在キャッシュ済みモデルを保持しているか

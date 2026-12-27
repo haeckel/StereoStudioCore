@@ -102,10 +102,76 @@ public enum StudioRAFTRebaseliner {
         let inpaintState: MTLComputePipelineState?
         let lock = NSLock()
 
+        struct ScratchBuffers {
+            let capacityPixels: Int
+            let bufSrcL: MTLBuffer
+            let bufSrcR: MTLBuffer
+            let bufULR: MTLBuffer
+            let bufURL: MTLBuffer
+            let bufFBL: MTLBuffer
+            let bufFBR: MTLBuffer
+            let bufZL: MTLBuffer
+            let bufZR: MTLBuffer
+            let bufAccumL: MTLBuffer
+            let bufAccumR: MTLBuffer
+            let bufFusedRGBA: MTLBuffer
+            let bufFusedZ: MTLBuffer
+            let bufOutL: MTLBuffer
+            let bufOutR: MTLBuffer
+        }
+
+        private var scratch: ScratchBuffers?
+
         var isAvailable: Bool {
             device != nil && queue != nil
                 && clearState != nil && splatZState != nil && splatColorState != nil
                 && fuseState != nil && inpaintState != nil
+        }
+
+        func obtainScratchLocked(pixelCount n: Int) -> ScratchBuffers? {
+            if let existing = scratch, existing.capacityPixels >= n && existing.capacityPixels <= max(n * 4, 2_500_000) {
+                return existing
+            }
+            guard let dev = device else { return nil }
+            let byteRGB = n * 3
+            let byteRGBA = n * 4
+            let byteFloat = n * MemoryLayout<Float>.size
+            let byteUInt = n * MemoryLayout<UInt32>.size
+            let byteAccum = n * 4 * MemoryLayout<UInt32>.size
+            guard let bufSrcL = dev.makeBuffer(length: byteRGB, options: .storageModeShared),
+                  let bufSrcR = dev.makeBuffer(length: byteRGB, options: .storageModeShared),
+                  let bufULR = dev.makeBuffer(length: byteFloat, options: .storageModeShared),
+                  let bufURL = dev.makeBuffer(length: byteFloat, options: .storageModeShared),
+                  let bufFBL = dev.makeBuffer(length: byteFloat, options: .storageModeShared),
+                  let bufFBR = dev.makeBuffer(length: byteFloat, options: .storageModeShared),
+                  let bufZL = dev.makeBuffer(length: byteUInt, options: .storageModePrivate),
+                  let bufZR = dev.makeBuffer(length: byteUInt, options: .storageModePrivate),
+                  let bufAccumL = dev.makeBuffer(length: byteAccum, options: .storageModePrivate),
+                  let bufAccumR = dev.makeBuffer(length: byteAccum, options: .storageModePrivate),
+                  let bufFusedRGBA = dev.makeBuffer(length: byteRGBA, options: .storageModePrivate),
+                  let bufFusedZ = dev.makeBuffer(length: byteFloat, options: .storageModePrivate),
+                  let bufOutL = dev.makeBuffer(length: byteRGB, options: .storageModeShared),
+                  let bufOutR = dev.makeBuffer(length: byteRGB, options: .storageModeShared) else {
+                return nil
+            }
+            let created = ScratchBuffers(
+                capacityPixels: n,
+                bufSrcL: bufSrcL, bufSrcR: bufSrcR,
+                bufULR: bufULR, bufURL: bufURL,
+                bufFBL: bufFBL, bufFBR: bufFBR,
+                bufZL: bufZL, bufZR: bufZR,
+                bufAccumL: bufAccumL, bufAccumR: bufAccumR,
+                bufFusedRGBA: bufFusedRGBA, bufFusedZ: bufFusedZ,
+                bufOutL: bufOutL, bufOutR: bufOutR
+            )
+            scratch = created
+            return created
+        }
+
+        func releaseScratch() {
+            lock.lock()
+            scratch = nil
+            lock.unlock()
         }
 
         private init() {
@@ -145,6 +211,11 @@ public enum StudioRAFTRebaseliner {
             fuseState = pFuse
             inpaintState = pInpaint
         }
+    }
+
+    /// 再利用中の Metal スクラッチバッファを同期解放する（メモリ 0 MB へ戻す）
+    public static func releaseCachedBuffers() {
+        MetalPipeline.shared.releaseScratch()
     }
 
     // MARK: - Prepare Horizontal Disparity Field (Cached Across Slider Drags)
@@ -476,7 +547,6 @@ public enum StudioRAFTRebaseliner {
     ) -> ([UInt8], [UInt8])? {
         let pipe = MetalPipeline.shared
         guard pipe.isAvailable,
-              let device = pipe.device,
               let queue = pipe.queue,
               let clearState = pipe.clearState,
               let splatZState = pipe.splatZState,
@@ -495,35 +565,50 @@ public enum StudioRAFTRebaseliner {
         let depthSign: Float = field.isSwapped ? 1.0 : -1.0
         let spanJump = max(2.5, Float(w) * 0.005)
 
-        let leftRGBA = rgbToRGBA8(leftRGB, pixelCount: n)
-        let rightRGBA = rgbToRGBA8(rightRGB, pixelCount: n)
-
         pipe.lock.lock()
         defer { pipe.lock.unlock() }
 
         return autoreleasepool {
-            let byteRGBA = n * 4
-            let byteFloat = n * MemoryLayout<Float>.size
-            let byteUInt = n * MemoryLayout<UInt32>.size
-            let byteAccum = n * 4 * MemoryLayout<UInt32>.size
-
-            guard let bufSrcL = device.makeBuffer(bytes: leftRGBA, length: byteRGBA, options: .storageModeShared),
-                  let bufSrcR = device.makeBuffer(bytes: rightRGBA, length: byteRGBA, options: .storageModeShared),
-                  let bufULR = device.makeBuffer(bytes: field.uLR, length: byteFloat, options: .storageModeShared),
-                  let bufURL = device.makeBuffer(bytes: field.uRL, length: byteFloat, options: .storageModeShared),
-                  let bufFBL = device.makeBuffer(bytes: field.fbL, length: byteFloat, options: .storageModeShared),
-                  let bufFBR = device.makeBuffer(bytes: field.fbR, length: byteFloat, options: .storageModeShared),
-                  let bufZL = device.makeBuffer(length: byteUInt, options: .storageModePrivate),
-                  let bufZR = device.makeBuffer(length: byteUInt, options: .storageModePrivate),
-                  let bufAccumL = device.makeBuffer(length: byteAccum, options: .storageModePrivate),
-                  let bufAccumR = device.makeBuffer(length: byteAccum, options: .storageModePrivate),
-                  let bufFusedRGBA = device.makeBuffer(length: byteRGBA, options: .storageModePrivate),
-                  let bufFusedZ = device.makeBuffer(length: byteFloat, options: .storageModePrivate),
-                  let bufOutL = device.makeBuffer(length: byteRGBA, options: .storageModeShared),
-                  let bufOutR = device.makeBuffer(length: byteRGBA, options: .storageModeShared),
+            guard let sb = pipe.obtainScratchLocked(pixelCount: n),
                   let cmdBuf = queue.makeCommandBuffer() else {
                 return nil
             }
+
+            let byteRGB = n * 3
+            let byteFloat = n * MemoryLayout<Float>.size
+            leftRGB.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(sb.bufSrcL.contents(), base, byteRGB) }
+            }
+            rightRGB.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(sb.bufSrcR.contents(), base, byteRGB) }
+            }
+            field.uLR.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(sb.bufULR.contents(), base, byteFloat) }
+            }
+            field.uRL.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(sb.bufURL.contents(), base, byteFloat) }
+            }
+            field.fbL.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(sb.bufFBL.contents(), base, byteFloat) }
+            }
+            field.fbR.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(sb.bufFBR.contents(), base, byteFloat) }
+            }
+
+            let bufSrcL = sb.bufSrcL
+            let bufSrcR = sb.bufSrcR
+            let bufULR = sb.bufULR
+            let bufURL = sb.bufURL
+            let bufFBL = sb.bufFBL
+            let bufFBR = sb.bufFBR
+            let bufZL = sb.bufZL
+            let bufZR = sb.bufZR
+            let bufAccumL = sb.bufAccumL
+            let bufAccumR = sb.bufAccumR
+            let bufFusedRGBA = sb.bufFusedRGBA
+            let bufFusedZ = sb.bufFusedZ
+            let bufOutL = sb.bufOutL
+            let bufOutR = sb.bufOutR
 
             let tg2D = MTLSize(width: 16, height: 16, depth: 1)
             let grid2D = MTLSize(width: w, height: h, depth: 1)
@@ -531,7 +616,7 @@ public enum StudioRAFTRebaseliner {
             func encodeEyeView(
                 targetT: Float,
                 isRightEyeOutput: Bool,
-                outRGBA: MTLBuffer
+                outRGB: MTLBuffer
             ) {
                 let mode: Int32
                 let shiftL: Float
@@ -627,22 +712,32 @@ public enum StudioRAFTRebaseliner {
                     enc.setComputePipelineState(inpaintState)
                     enc.setBuffer(bufFusedRGBA, offset: 0, index: 0)
                     enc.setBuffer(bufFusedZ, offset: 0, index: 1)
-                    enc.setBuffer(outRGBA, offset: 0, index: 2)
+                    enc.setBuffer(outRGB, offset: 0, index: 2)
                     enc.setBytes(&uniforms, length: MemoryLayout<RebaselineUniforms>.size, index: 3)
                     enc.dispatchThreads(grid2D, threadsPerThreadgroup: tg2D)
                     enc.endEncoding()
                 }
             }
 
-            encodeEyeView(targetT: tL, isRightEyeOutput: false, outRGBA: bufOutL)
-            encodeEyeView(targetT: tR, isRightEyeOutput: true, outRGBA: bufOutR)
+            encodeEyeView(targetT: tL, isRightEyeOutput: false, outRGB: bufOutL)
+            encodeEyeView(targetT: tR, isRightEyeOutput: true, outRGB: bufOutR)
 
             cmdBuf.commit()
             cmdBuf.waitUntilCompleted()
             guard cmdBuf.status == .completed else { return nil }
 
-            let outRGBL = rgbaToRGB8(bufOutL.contents().assumingMemoryBound(to: UInt8.self), pixelCount: n)
-            let outRGBR = rgbaToRGB8(bufOutR.contents().assumingMemoryBound(to: UInt8.self), pixelCount: n)
+            let outRGBL = [UInt8](unsafeUninitializedCapacity: byteRGB) { dst, count in
+                if let base = dst.baseAddress {
+                    memcpy(base, bufOutL.contents(), byteRGB)
+                }
+                count = byteRGB
+            }
+            let outRGBR = [UInt8](unsafeUninitializedCapacity: byteRGB) { dst, count in
+                if let base = dst.baseAddress {
+                    memcpy(base, bufOutR.contents(), byteRGB)
+                }
+                count = byteRGB
+            }
             return (outRGBL, outRGBR)
         }
     }
@@ -968,30 +1063,6 @@ public enum StudioRAFTRebaseliner {
         return err
     }
 
-    private static func rgbToRGBA8(_ rgb: [UInt8], pixelCount: Int) -> [UInt8] {
-        var rgba = [UInt8](repeating: 255, count: pixelCount * 4)
-        for i in 0..<pixelCount {
-            let s = i * 3
-            let d = i * 4
-            rgba[d] = rgb[s]
-            rgba[d + 1] = rgb[s + 1]
-            rgba[d + 2] = rgb[s + 2]
-        }
-        return rgba
-    }
-
-    private static func rgbaToRGB8(_ rgba: UnsafePointer<UInt8>, pixelCount: Int) -> [UInt8] {
-        var rgb = [UInt8](repeating: 0, count: pixelCount * 3)
-        for i in 0..<pixelCount {
-            let s = i * 4
-            let d = i * 3
-            rgb[d] = rgba[s]
-            rgb[d + 1] = rgba[s + 1]
-            rgb[d + 2] = rgba[s + 2]
-        }
-        return rgb
-    }
-
     // MARK: - Embedded Metal Shading Language Source
 
     private static let metalSource = """
@@ -1094,9 +1165,21 @@ public enum StudioRAFTRebaseliner {
         }
     }
 
+    inline float3 readRGB(device const uchar* srcRGB, int idx) {
+        int s = idx * 3;
+        return float3((float)srcRGB[s], (float)srcRGB[s + 1], (float)srcRGB[s + 2]);
+    }
+
+    inline void writeRGB(device uchar* outRGB, int idx, uchar3 rgb) {
+        int d = idx * 3;
+        outRGB[d] = rgb.r;
+        outRGB[d + 1] = rgb.g;
+        outRGB[d + 2] = rgb.b;
+    }
+
     inline void splatColorSpan(
         int x, int y, int width,
-        device const uchar4* srcRGBA,
+        device const uchar* srcRGB,
         device const float* uArr,
         device const float* fbArr,
         float shiftFactor, float zSign, float spanJumpThresh, float fbSigma,
@@ -1109,7 +1192,7 @@ public enum StudioRAFTRebaseliner {
         float z0 = zSign * u0;
         float x0 = (float)x + shiftFactor * u0;
         float conf0 = max(0.02f, exp(-max(0.0f, fbArr[idx]) / fbSigma));
-        float3 c0 = float3(srcRGBA[idx].rgb);
+        float3 c0 = readRGB(srcRGB, idx);
         const uint zTolKey = 4096u; // 1.0 px depth tolerance
 
         int ix0 = (int)rint(x0);
@@ -1134,7 +1217,7 @@ public enum StudioRAFTRebaseliner {
                 if (lo <= hi && (hi - lo) <= 6) {
                     float z1 = zSign * u1;
                     float conf1 = max(0.02f, exp(-max(0.0f, fbArr[idx + 1]) / fbSigma));
-                    float3 c1 = float3(srcRGBA[idx + 1].rgb);
+                    float3 c1 = readRGB(srcRGB, idx + 1);
                     float dxSpan = max(1e-4f, fabs(x1 - x0));
                     for (int ix = lo; ix <= hi; ++ix) {
                         float frac = clamp(fabs((float)ix - x0) / dxSpan, 0.0f, 1.0f);
@@ -1158,8 +1241,8 @@ public enum StudioRAFTRebaseliner {
     }
 
     kernel void rebaseline_splat_color(
-        device const uchar4* srcL [[buffer(0)]],
-        device const uchar4* srcR [[buffer(1)]],
+        device const uchar* srcL [[buffer(0)]],
+        device const uchar* srcR [[buffer(1)]],
         device const float* uLR [[buffer(2)]],
         device const float* uRL [[buffer(3)]],
         device const float* fbL [[buffer(4)]],
@@ -1241,7 +1324,7 @@ public enum StudioRAFTRebaseliner {
     kernel void rebaseline_inpaint(
         device const uchar4* fusedRGBA [[buffer(0)]],
         device const float* fusedZ [[buffer(1)]],
-        device uchar4* outRGBA [[buffer(2)]],
+        device uchar* outRGB [[buffer(2)]],
         constant RebaselineUniforms& u [[buffer(3)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
@@ -1253,7 +1336,7 @@ public enum StudioRAFTRebaseliner {
 
         uchar4 cur = fusedRGBA[idx];
         if (cur.a > 0u) {
-            outRGBA[idx] = cur;
+            writeRGB(outRGB, idx, cur.rgb);
             return;
         }
 
@@ -1272,25 +1355,25 @@ public enum StudioRAFTRebaseliner {
             float zr = fusedZ[ri];
             // 背景優先（Z が小さい方 = より遠景側を優先し前景の引き伸ばしを防止）
             if (zl + 1.5f < zr) {
-                outRGBA[idx] = fusedRGBA[li];
+                writeRGB(outRGB, idx, fusedRGBA[li].rgb);
             } else if (zr + 1.5f < zl) {
-                outRGBA[idx] = fusedRGBA[ri];
+                writeRGB(outRGB, idx, fusedRGBA[ri].rgb);
             } else {
                 float dl = (float)(x - leftX);
                 float dr = (float)(rightX - x);
                 float wl = dr / (dl + dr);
                 float wr = dl / (dl + dr);
                 float3 col = wl * float3(fusedRGBA[li].rgb) + wr * float3(fusedRGBA[ri].rgb);
-                outRGBA[idx] = uchar4(uchar3(clamp(rint(col), 0.0f, 255.0f)), 255u);
+                writeRGB(outRGB, idx, uchar3(clamp(rint(col), 0.0f, 255.0f)));
             }
             return;
         }
         if (leftX >= 0) {
-            outRGBA[idx] = fusedRGBA[row + leftX];
+            writeRGB(outRGB, idx, fusedRGBA[row + leftX].rgb);
             return;
         }
         if (rightX >= 0) {
-            outRGBA[idx] = fusedRGBA[row + rightX];
+            writeRGB(outRGB, idx, fusedRGBA[row + rightX].rgb);
             return;
         }
 
@@ -1298,15 +1381,15 @@ public enum StudioRAFTRebaseliner {
         int maxV = min(32, u.height);
         for (int d = 1; d <= maxV; ++d) {
             if (y - d >= 0 && fusedRGBA[(y - d) * u.width + x].a > 0u) {
-                outRGBA[idx] = fusedRGBA[(y - d) * u.width + x];
+                writeRGB(outRGB, idx, fusedRGBA[(y - d) * u.width + x].rgb);
                 return;
             }
             if (y + d < u.height && fusedRGBA[(y + d) * u.width + x].a > 0u) {
-                outRGBA[idx] = fusedRGBA[(y + d) * u.width + x];
+                writeRGB(outRGB, idx, fusedRGBA[(y + d) * u.width + x].rgb);
                 return;
             }
         }
-        outRGBA[idx] = uchar4(0, 0, 0, 255);
+        writeRGB(outRGB, idx, uchar3(0, 0, 0));
     }
     """
 }
