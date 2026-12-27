@@ -290,9 +290,12 @@ public enum StudioHandoffManager {
             try depthPNG.write(to: pkgDir.appendingPathComponent("depth16.png"), options: .atomic)
 
             if includeRGBDSideBySide,
-               let depthSrc = CGImageSourceCreateWithData(depthPNG as CFData, nil),
-               let depthCG = CGImageSourceCreateImageAtIndex(depthSrc, 0, nil),
-               let rgbdPNG = RGBDImageCodec.composeRGBDSideBySidePNG(colorImage: colorImage, depthImage: depthCG) {
+               let rgbdPNG = RGBDImageCodec.composeRGBD16BitSideBySidePNG(
+                   colorImage: colorImage,
+                   disparityValues: depthValues,
+                   width: width,
+                   height: height
+               ) {
                 rgbdName = "rgbd.png"
                 try rgbdPNG.write(to: pkgDir.appendingPathComponent("rgbd.png"), options: .atomic)
             }
@@ -426,16 +429,11 @@ public enum StudioHandoffManager {
             .replacingOccurrences(of: ":", with: "_")
 
         if let depthValues = loaded.depthValues,
-           let depthPNG = RGBDImageCodec.encodeDisparityTo16BitPNG(
-               values: depthValues,
+           let rgbdPNG = RGBDImageCodec.composeRGBD16BitSideBySidePNG(
+               colorImage: loaded.colorImage,
+               disparityValues: depthValues,
                width: loaded.colorImage.width,
                height: loaded.colorImage.height
-           ),
-           let depthSrc = CGImageSourceCreateWithData(depthPNG as CFData, nil),
-           let depthCG = CGImageSourceCreateImageAtIndex(depthSrc, 0, nil),
-           let rgbdPNG = RGBDImageCodec.composeRGBDSideBySidePNG(
-               colorImage: loaded.colorImage,
-               depthImage: depthCG
            ) {
             let outURL = loaded.directoryURL.appendingPathComponent("\(rawTitle)_rgbd.png")
             if (try? rgbdPNG.write(to: outURL, options: .atomic)) != nil {

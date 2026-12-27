@@ -174,13 +174,20 @@ public enum RGBDImageCodec {
         return nonGrayCount * 50 <= pixelCount
     }
 
-    /// 任意の CGImage（8-bit / 16-bit / RGB / Grayscale）から 0.0...1.0 の Disparity Float 配列を抽出する
+    /// 任意の CGImage（8-bit / 16-bit / RGB / Grayscale）から 0.0...1.0 の Disparity Float 配列を抽出する。
+    /// sRGB ↔ DeviceGray 間の ColorSync ガンマ変換による中間値歪みを完全に防ぐため、
+    /// 標準 16-bit / 8-bit 整数フォーマットでは色空間変換を経由せず生ピクセル値を直接読み出す。
     public static func extractNormalizedDisparity(from cgImage: CGImage) -> [Float]? {
         let width = cgImage.width
         let height = cgImage.height
         guard width > 0, height > 0 else { return nil }
         let count = width * height
 
+        if let direct = extractNormalizedDisparityDirectNoColorSync(from: cgImage) {
+            return direct
+        }
+
+        // 特殊フォーマット（インデックスカラー・Float 等）向けフォールバック
         var decodedU16 = [UInt16](repeating: 0, count: count)
         let cs = CGColorSpaceCreateDeviceGray()
         let bitmapInfo = CGImageAlphaInfo.none.rawValue | CGBitmapInfo.byteOrder16Little.rawValue
@@ -202,6 +209,109 @@ public enum RGBDImageCodec {
         vDSP_vfltu16(decodedU16, 1, &outFloats, 1, vDSP_Length(count))
         vDSP_vsmul(outFloats, 1, &invScale, &outFloats, 1, vDSP_Length(count))
         return outFloats
+    }
+
+    /// ColorSync 色空間変換をバイパスして 16-bit / 8-bit の生チャンネル値から厳密に 0.0...1.0 を抽出する
+    private static func extractNormalizedDisparityDirectNoColorSync(from cgImage: CGImage) -> [Float]? {
+        let width = cgImage.width
+        let height = cgImage.height
+        let bpc = cgImage.bitsPerComponent
+        let bpp = cgImage.bitsPerPixel
+        let bpr = cgImage.bytesPerRow
+        let info = cgImage.bitmapInfo
+        guard (bpc == 16 || bpc == 8),
+              !info.contains(.floatComponents),
+              bpp % bpc == 0 else {
+            return nil
+        }
+        let channels = bpp / bpc
+        guard channels >= 1 && channels <= 4 else { return nil }
+        guard let cfData = cgImage.dataProvider?.data else { return nil }
+        let data = cfData as Data
+        guard data.count >= height * bpr else { return nil }
+
+        let alphaInfo = cgImage.alphaInfo
+        let alphaFirst: Bool
+        switch alphaInfo {
+        case .premultipliedFirst, .first, .noneSkipFirst:
+            alphaFirst = true
+        default:
+            alphaFirst = false
+        }
+        let chOffset = (alphaFirst && channels >= 2) ? 1 : 0
+        let colorChannels = (channels == 1 || channels == 2) ? 1 : 3
+        guard chOffset + colorChannels <= channels else { return nil }
+
+        var out = [Float](repeating: 0, count: width * height)
+
+        if bpc == 16 {
+            let orderMask = info.rawValue & CGBitmapInfo.byteOrderMask.rawValue
+            let isBigEndian: Bool
+            if orderMask == CGBitmapInfo.byteOrder16Big.rawValue {
+                isBigEndian = true
+            } else if orderMask == CGBitmapInfo.byteOrder16Little.rawValue {
+                isBigEndian = false
+            } else {
+                // byteOrderDefault: CoreGraphics の 16-bit PNG デコードはホスト順 / Big-Endian に依存するため明示判定不可なら Big-Endian 扱いを避けフォールバックせず確認
+                #if _endian(little)
+                isBigEndian = false
+                #else
+                isBigEndian = true
+                #endif
+            }
+            let bytesPerPixel = channels * 2
+            let inv65535: Float = 1.0 / 65535.0
+            let inv3x65535: Float = 1.0 / (3.0 * 65535.0)
+
+            data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                @inline(__always)
+                func readU16(_ ptr: UnsafePointer<UInt8>) -> UInt16 {
+                    if isBigEndian {
+                        return (UInt16(ptr[0]) << 8) | UInt16(ptr[1])
+                    } else {
+                        return UInt16(ptr[0]) | (UInt16(ptr[1]) << 8)
+                    }
+                }
+                for y in 0..<height {
+                    let rowPtr = base.advanced(by: y * bpr)
+                    let dstRow = y * width
+                    for x in 0..<width {
+                        let px = rowPtr.advanced(by: x * bytesPerPixel + chOffset * 2)
+                        if colorChannels == 1 {
+                            out[dstRow + x] = Float(readU16(px)) * inv65535
+                        } else {
+                            let r = UInt32(readU16(px))
+                            let g = UInt32(readU16(px.advanced(by: 2)))
+                            let b = UInt32(readU16(px.advanced(by: 4)))
+                            out[dstRow + x] = Float(r + g + b) * inv3x65535
+                        }
+                    }
+                }
+            }
+            return out
+        } else {
+            let bytesPerPixel = channels
+            let inv255: Float = 1.0 / 255.0
+            let inv3x255: Float = 1.0 / (3.0 * 255.0)
+            data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                for y in 0..<height {
+                    let rowPtr = base.advanced(by: y * bpr)
+                    let dstRow = y * width
+                    for x in 0..<width {
+                        let px = rowPtr.advanced(by: x * bytesPerPixel + chOffset)
+                        if colorChannels == 1 {
+                            out[dstRow + x] = Float(px[0]) * inv255
+                        } else {
+                            let sum = UInt32(px[0]) + UInt32(px[1]) + UInt32(px[2])
+                            out[dstRow + x] = Float(sum) * inv3x255
+                        }
+                    }
+                }
+            }
+            return out
+        }
     }
 
     /// 正規化 Disparity Float 配列を 16-bit グレースケール PNG Data へエンコードする
@@ -240,6 +350,94 @@ public enum RGBDImageCodec {
             return nil
         }
         return encodeCGImageToPNGData(cgImg)
+    }
+
+    /// Color CGImage と正規化深度配列（0.0...1.0）を **16-bit Side-by-Side RGB+D PNG Data** として合成する。
+    /// 左半分 = 16-bit 拡張 sRGB カラー、右半分 = 16-bit グレースケール深度（R=G=B=u16）。
+    /// `RGBDImageCodec.autoSplitRGBDFileIfApplicable` / `extractNormalizedDisparity` で ColorSync 歪みゼロ・16-bit 精度無劣化で復元可能。
+    public static func composeRGBD16BitSideBySidePNG(
+        colorImage: CGImage,
+        disparityValues: [Float],
+        width: Int,
+        height: Int
+    ) -> Data? {
+        guard width > 0, height > 0, disparityValues.count == width * height else { return nil }
+
+        // 左半分カラーを width x height の 8-bit sRGB RGBA へ正規化描画
+        var rgba8 = [UInt8](repeating: 255, count: width * height * 4)
+        let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let ctxInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+        guard let ctx = CGContext(
+            data: &rgba8,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: srgb,
+            bitmapInfo: ctxInfo
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(colorImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        // 16-bit RGB (3ch x 16-bit = 48 bpp, Big-Endian) Side-by-Side バッファを構築
+        let totalW = width * 2
+        let bytesPerRow = totalW * 6 // 3 channels * 2 bytes
+        var outBytes = [UInt8](repeating: 0, count: height * bytesPerRow)
+
+        outBytes.withUnsafeMutableBytes { outRaw in
+            guard let base = outRaw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            for y in 0..<height {
+                let rowBase = base.advanced(by: y * bytesPerRow)
+                let srcRow = y * width
+                // 左半分: RGB (v * 257 -> 0..65535, Big-Endian)
+                for x in 0..<width {
+                    let s = (srcRow + x) * 4
+                    let d = rowBase.advanced(by: x * 6)
+                    let r8 = rgba8[s]
+                    let g8 = rgba8[s + 1]
+                    let b8 = rgba8[s + 2]
+                    // v * 257 == (v << 8) | v なので上位・下位バイトとも同一
+                    d[0] = r8; d[1] = r8
+                    d[2] = g8; d[3] = g8
+                    d[4] = b8; d[5] = b8
+                }
+                // 右半分: 16-bit 深度 (R=G=B=u16, Big-Endian)
+                let rightBase = rowBase.advanced(by: width * 6)
+                for x in 0..<width {
+                    let rawVal = disparityValues[srcRow + x]
+                    let clamped = rawVal.isFinite ? min(1.0, max(0.0, rawVal)) : 0.0
+                    let u16 = UInt16((clamped * 65535.0).rounded())
+                    let hi = UInt8(u16 >> 8)
+                    let lo = UInt8(u16 & 0xFF)
+                    let d = rightBase.advanced(by: x * 6)
+                    d[0] = hi; d[1] = lo
+                    d[2] = hi; d[3] = lo
+                    d[4] = hi; d[5] = lo
+                }
+            }
+        }
+
+        let rawData = Data(outBytes)
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue | CGBitmapInfo.byteOrder16Big.rawValue)
+        guard let provider = CGDataProvider(data: rawData as CFData),
+              let cgCombined = CGImage(
+                width: totalW,
+                height: height,
+                bitsPerComponent: 16,
+                bitsPerPixel: 48,
+                bytesPerRow: bytesPerRow,
+                space: srgb,
+                bitmapInfo: bitmapInfo,
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            return nil
+        }
+        return encodeCGImageToPNGData(cgCombined)
     }
 
     /// Color CGImage と Depth CGImage を左右 Side-by-Side 8-bit sRGB PNG Data として合成する
