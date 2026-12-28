@@ -1031,14 +1031,21 @@ public enum ArchivalVersoTextPreprocessor {
             return true
         }
 
-        // (d) 短行多段羅列＋散文ピリオド終端の欠如（番号なし 3 段組一覧表等）
+        // (d) 短行多段羅列（番号なし 3 段組一覧表等）:
+        //     狭い 1〜2 段組の散文解説（1 行 35〜45 文字だがピリオドは 3〜4 行に 1 回で機能語が多い）と明確に区別するため、
+        //     「短行率 >= 70%」かつ「行末ピリオド率 >= 50%」かつ「散文機能語を含む行の割合 < 20%」を要件とする。
         if nonEmptyLines.count >= 10 {
             let shortLineCount = nonEmptyLines.filter { $0.count <= 48 }.count
-            let longProseSentenceCount = nonEmptyLines.filter { line in
-                line.count >= 65 && (line.hasSuffix(".") || line.hasSuffix("?") || line.hasSuffix("!"))
+            let periodEndedCount = nonEmptyLines.filter { $0.hasSuffix(".") || $0.hasSuffix(".)") }.count
+            let proseFunctionWords = [" is ", " are ", " was ", " were ", " that ", " which ", " have ", " has ", " they ", " this ", " because ", " their "]
+            let proseLineCount = nonEmptyLines.filter { line in
+                let padded = " \(line.lowercased()) "
+                return proseFunctionWords.contains { padded.contains($0) }
             }.count
             let shortRatio = Double(shortLineCount) / Double(nonEmptyLines.count)
-            if shortRatio >= 0.70 && longProseSentenceCount <= 1 {
+            let periodRatio = Double(periodEndedCount) / Double(nonEmptyLines.count)
+            let proseRatio = Double(proseLineCount) / Double(nonEmptyLines.count)
+            if shortRatio >= 0.70 && periodRatio >= 0.50 && proseRatio < 0.20 {
                 return true
             }
         }
