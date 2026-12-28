@@ -260,7 +260,7 @@ public enum ArchivalOCRTextNormalizer {
 // MARK: - Prompt Builder & JSON Schema (Pass 1 / Pass 2)
 
 public enum ArchivalOCRPromptBuilder {
-    public static let pass1MaxOutputTokens = 512
+    public static let pass1MaxOutputTokens = 768
     public static let pass2MaxOutputTokens = 2048
 
     /// 19〜20世紀ステレオカード固有の短い用語ヒント
@@ -285,7 +285,7 @@ public enum ArchivalOCRPromptBuilder {
        (b) If [CARD SIDE: FRONT_CAPTION] is absent or empty, AND [CARD SIDE: VERSO_BODY] is present and non-empty AND is NOT a multi-item series catalog list (e.g., a numbered or multi-column list of many views in a series), you MAY extract titleOriginal and titleJa from the clear heading/title in [CARD SIDE: VERSO_BODY] (e.g., an E. Anthony paper label or a Keystone/Underwood verso description heading).
        (c) If BOTH [CARD SIDE: FRONT_CAPTION] and [CARD SIDE: VERSO_BODY] are absent/empty, OR if [CARD SIDE: FRONT_CAPTION] is absent/empty and [CARD SIDE: VERSO_BODY] is a series catalog list (numbered list, multi-column list of views, ditto marks, or "subject published on this Card is underlined"), you MUST set BOTH titleOriginal and titleJa to null (NEVER borrow margin fragments or pick an arbitrary entry such as the first numbered item "200" from a catalog list). Even for a catalog list, you MAY still extract seriesName, publisher, locationOriginal, and countryISO from the series heading, imprint, or margins.
     6. Do NOT copy long verso body text into the JSON. Write a concise 1-2 sentence Japanese summary in captionSummaryJa only.
-    7. Minor OCR typo correction ONLY: You may fix obvious 1-2 character OCR typos on clearly recognizable known publishers/cities/words (e.g., "Underwood @Underwood" -> "Underwood & Underwood", "Keystone Tiera Company" -> "Keystone View Company", "International View Ga." -> "International View Co.", "Grittith" -> "Griffith", "Secatur, All." -> "Decatur, Ill.", "Commissary Dent." -> "Commissary Dept.", "May sth" -> "May 5th"), and list each fix as "wrong -> fixed" in ocrCorrections. NEVER guess or fabricate a publisher, year, location, or country from unreadable garbled fragments (e.g., "Sonntanal in de", "epsťene"); if unreadable or absent, set those fields to null.
+    7. Minor OCR typo correction ONLY: You may fix obvious 1-2 character OCR typos on clearly recognizable known publishers/cities/words (e.g., "Underwood @Underwood" -> "Underwood & Underwood", "Keystone Tiera Company" -> "Keystone View Company", "International View Ga." -> "International View Co.", "Grittith" -> "Griffith", "Secatur, All." -> "Decatur, Ill.", "Commissary Dent." -> "Commissary Dept.", "May sth" -> "May 5th"), and list at most 5 concise fixes as "wrong -> fixed" in ocrCorrections (NEVER enumerate individual catalog-list place names in ocrCorrections). NEVER guess or fabricate a publisher, year, location, or country from unreadable garbled fragments (e.g., "Sonntanal in de", "epsťene"); if unreadable or absent, set those fields to null.
     8. Populate evidence.*Span with exact short verbatim substrings copied from the input OCR (or null if absent).
     9. countryISO must be a 2-letter uppercase ISO-3166-1 code ("JP","US","FR","DE","CH","GB","IT","CN","CA") or null — set it from the photograph's subject location when present (NOT merely a publisher's branch office like Toronto-Canada if the photo itself is elsewhere).
     10. subjects: max 6 concise, meaningful archival tags (places, historical events, monuments, subjects). NEVER include garbled or meaningless OCR noise fragments (e.g., "Mishere", "Hen Bers", "Sonntanal") in subjects; return [] if no clear subject exists.
@@ -519,8 +519,8 @@ public enum ArchivalOCRMetadataDecoder {
         // subjects（欠落時は空配列補完）
         let subjects = (root["subjects"] as? [Any])?.compactMap { nonEmptyString($0) } ?? []
 
-        // ocrCorrections（文字列配列・辞書配列の両対応、欠落時は空配列補完）
-        var ocrCorrections = parseOCRCorrections(root["ocrCorrections"])
+        // ocrCorrections（文字列配列・辞書配列の両対応、欠落時は空配列補完、冗長暴走防止のため最大 5 件＋決定論的注記）
+        var ocrCorrections = Array(parseOCRCorrections(root["ocrCorrections"]).prefix(5))
         ocrCorrections.append(contentsOf: droppedYearNotes)
         var marginTitleOverrideReason: String? = nil
 
@@ -1174,6 +1174,83 @@ public enum ArchivalVersoTextPreprocessor {
         )
     }
 
+    /// Pass 1（JSON 構造化）投入前の裏面テキスト前処理：
+    /// 1) 美術館アクセッション番号（`84.XC.979 1 0 2 8` 等）と現代図書館スタンプ（`Glencoe Public Library` 等）を LLM 投入前に除去
+    /// 2) Keystone/Underwood 6 ヶ国語タイトル帯（キリル文字・仏/独/西/瑞反復帯）を分離除外（帯先頭の英語タイトル行は 1 行保全）
+    /// 3) `isLikelyCatalogList == true` なら一覧表全行を渡さず「上部見出し＋下部奥付＋代表数行」へ安全圧縮
+    /// 4) 長文解説は 4K コンテキストと JSON 安定性のため先頭＋末尾（奥付・Copyright）を優先して最大 `maxChars`（既定 1,400 文字）へ安全トリム
+    public static func prepareForPass1(_ versoBody: String, maxChars: Int = 1400) -> String {
+        let trimmed = versoBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+
+        let filtered = filterForTranslation(trimmed)
+
+        // 1. シリーズ全点一覧表の場合: 上部見出し＋下部奥付（PHOTOGRAPHED BY / Printer / underlined 等）＋代表数行へ圧縮
+        if filtered.isLikelyCatalogList {
+            let lines = stripInstitutionalNoise(from: trimmed).cleaned
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            if lines.count <= 10 {
+                let joined = lines.joined(separator: "\n")
+                return joined.count <= maxChars ? joined : String(joined.prefix(maxChars))
+            }
+            let head = Array(lines.prefix(4))
+            let tail = Array(lines.suffix(4))
+            // 中間行から奥付・underlined 宣言行があれば優先保全
+            let middle = lines.count > 8 ? Array(lines[4..<(lines.count - 4)]) : []
+            let imprintKeywords = ["photographed by", "published by", "printer", "copyright", "underlined", "series", "views"]
+            let keyMiddle = middle.filter { line in
+                let l = line.lowercased()
+                return imprintKeywords.contains { l.contains($0) }
+            }.prefix(3)
+
+            var compact: [String] = []
+            compact.append(contentsOf: head)
+            compact.append("[... catalog list items omitted ...]")
+            compact.append(contentsOf: keyMiddle)
+            compact.append(contentsOf: tail)
+            let result = compact.joined(separator: "\n")
+            return result.count <= maxChars ? result : String(result.prefix(maxChars))
+        }
+
+        // 2. 通常解説・紙ラベルの場合: 6 ヶ国語帯の英語先頭行があれば見出し情報として保全
+        var englishBandTitle: String? = nil
+        if let band = filtered.strippedMultilingualBand {
+            let bandLines = band
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            let nonEnglishDiacritics = CharacterSet(charactersIn: "àáâãäåçèéêëìíîïñòóôõöùúûüýÿÀÁÂÃÄÅÇÈÉÊËÌÍÎÏÑÒÓÔÕÖÙÚÛÜÝß")
+            if let first = bandLines.first,
+               !first.unicodeScalars.contains(where: { (0x0400...0x04FF).contains($0.value) }),
+               first.rangeOfCharacter(from: nonEnglishDiacritics) == nil,
+               first.count >= 6, first.count <= 110 {
+                englishBandTitle = first
+            }
+        }
+
+        var body = filtered.primaryBody
+        if body.count > maxChars {
+            // 先頭（見出し・導入）と末尾（奥付・Copyright・Bulletin）を両方保全して安全トリム
+            let tailBudget = min(420, maxChars / 3)
+            let headBudget = max(200, maxChars - tailBudget - 10)
+            let headPart = String(body.prefix(headBudget)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let tailPart = String(body.suffix(tailBudget)).trimmingCharacters(in: .whitespacesAndNewlines)
+            body = "\(headPart)\n...\n\(tailPart)"
+        }
+
+        if let enTitle = englishBandTitle, !body.lowercased().contains(enTitle.lowercased()) {
+            let combined = "\(enTitle)\n\n\(body)"
+            if combined.count <= maxChars {
+                return combined
+            }
+            let allowedBody = max(200, maxChars - enTitle.count - 4)
+            return "\(enTitle)\n\n\(String(body.prefix(allowedBody)))"
+        }
+        return body
+    }
+
     /// Pass 2 向けの超長文チャンク分割（既定 2,200 文字超で空行区切り最大 2 チャンクへ安全分割）
     public static func splitForPass2IfNeeded(_ text: String, maxCharsPerChunk: Int = 2200) -> [String] {
         let normalized = ArchivalOCRTextNormalizer.normalizeLineBreaks(text)
@@ -1486,17 +1563,17 @@ public enum RuleBasedArchivalOCRParser {
             }
         }
 
-        // タイトル推定（ルール 5 の 3 段階に準拠）
+        // タイトル推定（ルール 5 の 3 段階に準拠・散文文の途中切れを原題に誤採用しない）
         var titleOriginal: String? = nil
         if !caption.isEmpty {
             titleOriginal = caption
         } else if !noiseFreeVerso.isEmpty && !isCatalogList {
-            // 非一覧表の裏面から先頭の明確な見出し行を補完
-            let lines = noiseFreeVerso
+            // 改行を保持したまま各行を走査（6 ヶ国語帯の英語先頭行があれば候補先頭へ追加）
+            let rawLines = noiseFreeVerso
                 .components(separatedBy: "\n")
                 .map { $0.trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
-            if let heading = lines.first(where: { $0.count >= 6 && !ArchivalVersoTextPreprocessor.isMuseumAccessionNumber($0) }) {
+            if let heading = rawLines.first(where: { isPlausibleVersoHeadingLine($0) }) {
                 titleOriginal = heading
             }
         }
@@ -1531,5 +1608,41 @@ public enum RuleBasedArchivalOCRParser {
             ),
             rawSourceHash: input.rawSourceHash()
         )
+    }
+
+    /// ルールベースフォールバック用：裏面先頭の行が「明確な見出し／タイトル行」かを判定し、
+    /// 散文文（例: `You are looking ne...`, `In the northwestern part...`）や途中切れ行を原題へ誤採用しない。
+    private static func isPlausibleVersoHeadingLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 6, trimmed.count <= 100 else { return false }
+        guard !ArchivalVersoTextPreprocessor.isMuseumAccessionNumber(trimmed),
+              !ArchivalVersoTextPreprocessor.isInstitutionalLibraryStamp(trimmed) else {
+            return false
+        }
+        let lower = trimmed.lowercased()
+        // 典型的な散文開始句・解説導入文を除外
+        let proseOpeners = [
+            "you are ", "we are ", "this stereograph ", "this view ", "in the ", "on the ",
+            "at the ", "from the ", "when the ", "here we ", "here is ", "there is ",
+            "did you ", "it is ", "one of the "
+        ]
+        if proseOpeners.contains(where: { lower.hasPrefix($0) }) {
+            return false
+        }
+        // 大文字が 1 文字も含まれない行・先頭が小文字の行は散文折り返しとみなす
+        guard let first = trimmed.first, first.isUppercase || first.isNumber else { return false }
+        let words = trimmed.split(separator: " ").map(String.init)
+        guard words.count >= 2 else { return false }
+        // 全大文字見出し、またはタイトルケース（実質語の大文字開始率 >= 50%）のみ採用
+        let letters = trimmed.unicodeScalars.filter { CharacterSet.letters.contains($0) }
+        let upperLetters = letters.filter { CharacterSet.uppercaseLetters.contains($0) }
+        if !letters.isEmpty && Double(upperLetters.count) / Double(letters.count) >= 0.65 {
+            return true
+        }
+        let minorWords: Set<String> = ["of", "the", "in", "on", "at", "and", "to", "for", "by", "from", "with", "a", "an", "about"]
+        let majorWords = words.filter { !minorWords.contains($0.lowercased().trimmingCharacters(in: .punctuationCharacters)) }
+        guard !majorWords.isEmpty else { return false }
+        let capitalizedMajor = majorWords.filter { $0.first?.isUppercase == true }.count
+        return Double(capitalizedMajor) / Double(majorWords.count) >= 0.60
     }
 }

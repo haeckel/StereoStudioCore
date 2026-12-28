@@ -182,6 +182,15 @@ public struct StudioArchivalLLMCoordinator: Sendable {
         let sourceHash = input.rawSourceHash()
         let t0 = CFAbsoluteTimeGetCurrent()
 
+        // Pass 1 投入前処理: 美術館アクセッション番号・現代図書館スタンプ・6 ヶ国語帯・一覧表膨張・長文超過を安全整形
+        let preparedInput = ArchivalOCRInput(
+            frontMarginLeft: ArchivalVersoTextPreprocessor.stripInstitutionalNoise(from: input.frontMarginLeft).cleaned,
+            frontMarginRight: ArchivalVersoTextPreprocessor.stripInstitutionalNoise(from: input.frontMarginRight).cleaned,
+            frontTopCenter: ArchivalVersoTextPreprocessor.stripInstitutionalNoise(from: input.frontTopCenter).cleaned,
+            frontCaption: ArchivalVersoTextPreprocessor.stripInstitutionalNoise(from: input.frontCaption).cleaned,
+            versoBody: ArchivalVersoTextPreprocessor.prepareForPass1(input.versoBody)
+        )
+
         let systemPrompt: String
         let primarySchema: String?
         let primaryStrategy: StudioArchivalExtractionResult.StrategyUsed
@@ -207,7 +216,7 @@ public struct StudioArchivalLLMCoordinator: Sendable {
         // 1 次試行
         let primaryReq = StudioLLMGenerationRequest(
             systemPrompt: systemPrompt,
-            userPrompt: input.formattedLabeledText(),
+            userPrompt: preparedInput.formattedLabeledText(),
             jsonSchema: primarySchema,
             maxOutputTokens: ArchivalOCRPromptBuilder.pass1MaxOutputTokens,
             temperature: 0.0,
@@ -252,7 +261,7 @@ public struct StudioArchivalLLMCoordinator: Sendable {
         // 2 次試行（失敗時のみ 1 回自動リトライ）:
         // Issue #5240 により temperature 変更はせず、プロンプトと完全整合させた LLGuidance JSON Schema 制約＋エラー追記で修復
         let repairPrompt = ArchivalOCRPromptBuilder.makePass1RepairPrompt(
-            originalInput: input,
+            originalInput: preparedInput,
             previousOutput: firstOutputText,
             validationErrors: firstValidationErrors
         )

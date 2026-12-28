@@ -884,4 +884,81 @@ final class StudioLanguageModelAndLLMTests: XCTestCase {
         XCTAssertEqual(result.elapsedSeconds, 0.5, accuracy: 0.001)
         XCTAssertEqual(result.unexpectedScripts.map(\.scriptName), ["Cyrillic"])
     }
+
+    // MARK: - Phase B (Step 3b): Pass 1 Preprocessor, Noise Removal, Catalog Compression & Prose Heading Guard
+
+    func testPrepareForPass1StripsMultilingualBandNoiseAndTrimsLongVersoWithEnglishTitlePreserved() {
+        let longBody = String(repeating: "You are looking north from Lookout Mountain across the Tennessee River and Moccasin Bend. ", count: 22)
+        let fullVerso = """
+        \(longBody)
+        From Descriptive Bulletin No. 4, copyrighted, 1904, by Underwood & Underwood.
+
+        Confederate Signal Station, Lookout Mt., Chattanooga, Tenn.
+        Station à signales Confédérés, Mont Lookout, Chattanooga, Tenn.
+        Signalstation der Konföderierten, Lookout Mountain, Chattanooga, Tennessee.
+        Estación de señales Confederada, Monte Lookout, Chattanooga, Tenn.
+        Gemensam Signalstation, Lookout Mt., Chattanooga, Tenn.
+        Сигнальная станція конфедератной арміи; Чатануга, Тенн.
+        84.XC.1158.147
+        Glencoe Public Library
+        """
+
+        let prepared = ArchivalVersoTextPreprocessor.prepareForPass1(fullVerso, maxChars: 1400)
+        XCTAssertLessThanOrEqual(prepared.count, 1400)
+        // キリル文字・他言語帯・アクセッション番号・図書館スタンプは除去
+        XCTAssertFalse(prepared.contains("Сигнальная"))
+        XCTAssertFalse(prepared.contains("Station à signales"))
+        XCTAssertFalse(prepared.contains("84.XC.1158.147"))
+        XCTAssertFalse(prepared.contains("Glencoe Public Library"))
+        // 帯先頭の英語タイトル行は保全
+        XCTAssertTrue(prepared.contains("Confederate Signal Station, Lookout Mt., Chattanooga, Tenn."))
+    }
+
+    func testPrepareForPass1StripsAccessionNumberBeforeLLMWhilePreservingNo433AndCompressesCatalogList() {
+        // 3484daa5: 84.XC.979 1 0 2 8 が除去され No. 433. が保全されること
+        let anthonyVerso = """
+        ANTHONY'S INSTANTANEOUS VIEWS. 84.XC.979 1 0 2 8
+        No. 433.
+        FOURTH OF JULY IN AND ABOUT NEW YORK.
+        The Highlanders marching in Tryon Row, July 4th, 1860.
+        Published by E. Anthony, 501 Broadway, New-York.
+        """
+        let preparedAnthony = ArchivalVersoTextPreprocessor.prepareForPass1(anthonyVerso)
+        XCTAssertFalse(preparedAnthony.contains("84.XC.979"))
+        XCTAssertTrue(preparedAnthony.contains("No. 433"))
+        XCTAssertTrue(preparedAnthony.contains("E. Anthony"))
+
+        // 7b571e1a / abb87c33: 一覧表が安全圧縮され奥付が保全されること
+        var catalogLines = ["STEREOSCOPIC VIEWS, PROVINCETOWN, MASS."]
+        for i in 1...35 {
+            catalogLines.append("View Point \(i), Provincetown.")
+        }
+        catalogLines.append("F. Percy Goss, Printer.")
+        let catalogVerso = catalogLines.joined(separator: "\n")
+        let preparedCatalog = ArchivalVersoTextPreprocessor.prepareForPass1(catalogVerso)
+        XCTAssertTrue(preparedCatalog.contains("STEREOSCOPIC VIEWS, PROVINCETOWN, MASS."))
+        XCTAssertTrue(preparedCatalog.contains("catalog list items omitted"))
+        XCTAssertTrue(preparedCatalog.contains("F. Percy Goss, Printer."))
+        XCTAssertLessThan(preparedCatalog.count, catalogVerso.count / 2)
+    }
+
+    func testRuleBasedParserRejectsTruncatedProseLineAsTitleAndCapsOCRCorrections() throws {
+        // 散文の途中切れ（"You are looking ne"）を原題に誤採用せず nil（または明確な見出し行のみ採用）にする
+        let proseOnlyInput = ArchivalOCRInput(
+            versoBody: """
+            You are looking ne
+            forth, from a point almost three hundred feet above the Tennessee River.
+            """
+        )
+        let parsedProse = RuleBasedArchivalOCRParser.parse(proseOnlyInput)
+        XCTAssertNil(parsedProse.titleOriginal)
+
+        // decodeAndValidate が冗長な ocrCorrections（20 件）を最大 5 件へトリムすること
+        let twentyFixes = (1...20).map { "\"w\($0) -> f\($0)\"" }.joined(separator: ",")
+        let verboseJSON = """
+        {"schemaVersion":1,"catalogNumber":null,"seriesName":"Provincetown Views","titleOriginal":null,"titleJa":null,"captionSummaryJa":"説明。","locationOriginal":"Provincetown, Mass.","countryISO":"US","dateRange":{"startYear":null,"endYear":null,"circa":false,"basis":null},"publisher":{"name":"F. Percy Goss","offices":[],"patentOrCopyright":null},"subjects":["Provincetown"],"languageDetected":"en","ocrCorrections":[\(twentyFixes)],"evidence":{}}
+        """
+        let decoded = try ArchivalOCRMetadataDecoder.decodeAndValidate(rawOutput: verboseJSON)
+        XCTAssertLessThanOrEqual(decoded.ocrCorrections.count, 5)
+    }
 }
