@@ -46,6 +46,63 @@ public final class SpatialPhotoExporter {
         return context.makeImage()
     }
 
+    /// 空間写真の必須プロパティを絶対保護しつつ、許可されたメタデータ辞書（TIFF / EXIF / IPTC）のみを非破壊でマージする。
+    internal static func mergeImageProperties(
+        required: [CFString: Any],
+        additional: [CFString: Any]?
+    ) -> [CFString: Any] {
+        guard let additional, !additional.isEmpty else {
+            return required
+        }
+
+        let allowedDictionaryKeys: [CFString] = [
+            kCGImagePropertyTIFFDictionary,
+            kCGImagePropertyExifDictionary,
+            kCGImagePropertyIPTCDictionary
+        ]
+
+        var merged = required
+        for dictKey in allowedDictionaryKeys {
+            guard let additionalSub = additional[dictKey] as? [CFString: Any],
+                  !additionalSub.isEmpty else {
+                continue
+            }
+            var sanitizedSub = additionalSub
+            if dictKey == kCGImagePropertyExifDictionary,
+               let comment = sanitizedSub[kCGImagePropertyExifUserComment] as? String,
+               !comment.unicodeScalars.allSatisfy({ $0.isASCII }) {
+                // macOS ImageIO の HEIC EXIF UserComment (0x9286) は非 ASCII 文字列で末尾切断・NUL パディングを
+                // 起こすため、非 ASCII 時はドロップし UTF-8 完全保持される IPTC CaptionAbstract / TIFF ImageDescription を正とする
+                sanitizedSub.removeValue(forKey: kCGImagePropertyExifUserComment)
+            }
+            guard !sanitizedSub.isEmpty else {
+                continue
+            }
+            if let requiredSub = merged[dictKey] as? [CFString: Any] {
+                merged[dictKey] = sanitizedSub.merging(requiredSub) { _, requiredValue in requiredValue }
+            } else {
+                merged[dictKey] = sanitizedSub
+            }
+        }
+
+        // 空間写真コンテナ必須キーの不変性を最終的に再保証
+        for protectedKey in [
+            kCGImagePropertyGroups,
+            kCGImagePropertyHEIFDictionary,
+            kCGImagePropertyHasAlpha,
+            kCGImagePropertyPrimaryImage,
+            kCGImagePropertyOrientation
+        ] {
+            if let requiredValue = required[protectedKey] {
+                merged[protectedKey] = requiredValue
+            } else {
+                merged.removeValue(forKey: protectedKey)
+            }
+        }
+
+        return merged
+    }
+
     /// 指定された左右の画像バッファとカメラパラメータから空間メディアを書き出す
     public static func export(
         leftImage: CGImage,
@@ -54,7 +111,8 @@ public final class SpatialPhotoExporter {
         fovHorizontalDegrees: CGFloat,
         baselineMM: CGFloat,
         disparityAdjustment: CGFloat,
-        projectionKind: SpatialProjectionKind = .rectilinear
+        projectionKind: SpatialProjectionKind = .rectilinear,
+        additionalMetadata: [CFString: Any]? = nil
     ) -> Bool {
         print("[Swift] SpatialPhotoExporter.export started.")
         print("[Swift] Output URL: \(outputURL.path)")
@@ -172,9 +230,15 @@ public final class SpatialPhotoExporter {
             kCGImagePropertyHasAlpha: false
         ]
 
+        // 左目（index 0・Primary Image）にのみ許可メタデータ（TIFF / EXIF / IPTC）を非破壊マージ
+        let mergedLeftProperties = mergeImageProperties(
+            required: leftProperties,
+            additional: additionalMetadata
+        )
+
         // デスティネーションへの画像とメタデータの書き込み
         print("[Swift] Adding left image...")
-        CGImageDestinationAddImage(destination, cleanLeft, leftProperties as CFDictionary)
+        CGImageDestinationAddImage(destination, cleanLeft, mergedLeftProperties as CFDictionary)
 
         print("[Swift] Adding right image...")
         CGImageDestinationAddImage(destination, cleanRight, rightProperties as CFDictionary)
