@@ -292,24 +292,42 @@ public struct StudioArchivalLLMCoordinator: Sendable {
     }
 
     public func translateText(_ rawText: String) async throws -> StudioTranslationResult {
-        let normalized = ArchivalOCRPromptBuilder.makePass2UserPrompt(text: rawText)
-        let req = StudioLLMGenerationRequest(
-            systemPrompt: ArchivalOCRPromptBuilder.pass2SystemPrompt,
-            userPrompt: normalized,
-            jsonSchema: nil,
-            maxOutputTokens: ArchivalOCRPromptBuilder.pass2MaxOutputTokens,
-            temperature: 0.0,
-            topK: 1
-        )
-        let resp = try await server.generate(req)
-        let trimmed = resp.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if ArchivalTranslationQualityChecker.isRefusalOrChatBoilerplate(trimmed) {
+        // 多言語タイトル帯（Keystone/Underwood 6 ヶ国語）および美術館収蔵番号・図書館スタンプを事前除外
+        let filtered = ArchivalVersoTextPreprocessor.filterForTranslation(rawText)
+        let effectiveSource = filtered.primaryBody.isEmpty
+            ? ArchivalOCRPromptBuilder.makePass2UserPrompt(text: rawText)
+            : filtered.primaryBody
+        let chunks = ArchivalVersoTextPreprocessor.splitForPass2IfNeeded(effectiveSource, maxCharsPerChunk: 2200)
+        guard !chunks.isEmpty else {
             throw StudioLLMError.generationFailed("翻訳対象の有効な本文が不足しているため、翻訳ドラフトを生成できませんでした。")
         }
-        let hits = ArchivalTranslationQualityChecker.detectUnexpectedScripts(in: trimmed)
+
+        var translatedChunks: [String] = []
+        var totalElapsed: Double = 0
+
+        for chunk in chunks {
+            let req = StudioLLMGenerationRequest(
+                systemPrompt: ArchivalOCRPromptBuilder.pass2SystemPrompt,
+                userPrompt: ArchivalOCRPromptBuilder.makePass2UserPrompt(text: chunk),
+                jsonSchema: nil,
+                maxOutputTokens: ArchivalOCRPromptBuilder.pass2MaxOutputTokens,
+                temperature: 0.0,
+                topK: 1
+            )
+            let resp = try await server.generate(req)
+            totalElapsed += resp.elapsedSeconds
+            let trimmed = resp.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if ArchivalTranslationQualityChecker.isRefusalOrChatBoilerplate(trimmed) {
+                throw StudioLLMError.generationFailed("翻訳対象の有効な本文が不足しているため、翻訳ドラフトを生成できませんでした。")
+            }
+            translatedChunks.append(trimmed)
+        }
+
+        let combined = translatedChunks.joined(separator: "\n\n")
+        let hits = ArchivalTranslationQualityChecker.detectUnexpectedScripts(in: combined)
         return StudioTranslationResult(
-            translatedJapanese: trimmed,
-            elapsedSeconds: resp.elapsedSeconds,
+            translatedJapanese: combined,
+            elapsedSeconds: totalElapsed,
             unexpectedScripts: hits
         )
     }

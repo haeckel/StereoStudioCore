@@ -261,7 +261,7 @@ public enum ArchivalOCRTextNormalizer {
 
 public enum ArchivalOCRPromptBuilder {
     public static let pass1MaxOutputTokens = 512
-    public static let pass2MaxOutputTokens = 1280
+    public static let pass2MaxOutputTokens = 2048
 
     /// 19〜20世紀ステレオカード固有の短い用語ヒント
     public static let archivalGlossaryHint = """
@@ -280,12 +280,16 @@ public enum ArchivalOCRPromptBuilder {
     2. ALWAYS include every required key shown in the template below.
     3. dateRange.circa MUST be a JSON boolean (true or false), NEVER null.
     4. dateRange.startYear and endYear MUST be integers for the card's PHOTOGRAPH/PUBLICATION/COPYRIGHT year (strictly within 1840-1960), or null if absent/unreadable (e.g., garbled "loJo", "lago"). NEVER put catalog numbers (e.g., "1701.", "1686") or ancient monument dates from body text (e.g., "1252", "1633") into dateRange.
-    5. Whenever [CARD SIDE: FRONT_CAPTION] is present and non-empty, you MUST extract titleOriginal ONLY from [CARD SIDE: FRONT_CAPTION] (the cleaned subject title; NEVER take publisher names, office addresses, or margin slogans like "Manufacturers and Publishers" from FRONT_MARGIN_LEFT/RIGHT as titleOriginal, and do NOT leave titleOriginal null even when the caption looks like a place name) AND populate titleJa with a natural Japanese translation of that title (NEVER null). Conversely, if [CARD SIDE: FRONT_CAPTION] is absent or empty, set BOTH titleOriginal and titleJa to null (do NOT put margin fragments into titleOriginal).
+    5. Title extraction hierarchy (strictly preserve margin anti-borrowing):
+       (a) Whenever [CARD SIDE: FRONT_CAPTION] is present and non-empty, you MUST extract titleOriginal ONLY from [CARD SIDE: FRONT_CAPTION] (the cleaned subject title; NEVER take publisher names, office addresses, or margin slogans like "Manufacturers and Publishers" from FRONT_MARGIN_LEFT/RIGHT as titleOriginal, and do NOT leave titleOriginal null even when the caption looks like a place name) AND populate titleJa with a natural Japanese translation of that title (NEVER null).
+       (b) If [CARD SIDE: FRONT_CAPTION] is absent or empty, AND [CARD SIDE: VERSO_BODY] is present and non-empty AND is NOT a multi-item series catalog list (e.g., a numbered or multi-column list of many views in a series), you MAY extract titleOriginal and titleJa from the clear heading/title in [CARD SIDE: VERSO_BODY] (e.g., an E. Anthony paper label or a Keystone/Underwood verso description heading).
+       (c) If BOTH [CARD SIDE: FRONT_CAPTION] and [CARD SIDE: VERSO_BODY] are absent/empty, OR if [CARD SIDE: FRONT_CAPTION] is absent/empty and [CARD SIDE: VERSO_BODY] is a series catalog list (numbered list, multi-column list of views, ditto marks, or "subject published on this Card is underlined"), you MUST set BOTH titleOriginal and titleJa to null (NEVER borrow margin fragments or pick an arbitrary entry such as the first numbered item "200" from a catalog list). Even for a catalog list, you MAY still extract seriesName, publisher, locationOriginal, and countryISO from the series heading, imprint, or margins.
     6. Do NOT copy long verso body text into the JSON. Write a concise 1-2 sentence Japanese summary in captionSummaryJa only.
     7. Minor OCR typo correction ONLY: You may fix obvious 1-2 character OCR typos on clearly recognizable known publishers/cities/words (e.g., "Underwood @Underwood" -> "Underwood & Underwood", "Keystone Tiera Company" -> "Keystone View Company", "International View Ga." -> "International View Co.", "Grittith" -> "Griffith", "Secatur, All." -> "Decatur, Ill.", "Commissary Dent." -> "Commissary Dept.", "May sth" -> "May 5th"), and list each fix as "wrong -> fixed" in ocrCorrections. NEVER guess or fabricate a publisher, year, location, or country from unreadable garbled fragments (e.g., "Sonntanal in de", "epsťene"); if unreadable or absent, set those fields to null.
     8. Populate evidence.*Span with exact short verbatim substrings copied from the input OCR (or null if absent).
     9. countryISO must be a 2-letter uppercase ISO-3166-1 code ("JP","US","FR","DE","CH","GB","IT","CN","CA") or null — set it from the photograph's subject location when present (NOT merely a publisher's branch office like Toronto-Canada if the photo itself is elsewhere).
     10. subjects: max 6 concise, meaningful archival tags (places, historical events, monuments, subjects). NEVER include garbled or meaningless OCR noise fragments (e.g., "Mishere", "Hen Bers", "Sonntanal") in subjects; return [] if no clear subject exists.
+    11. Exclude modern museum accession numbers (e.g., "84.XC.729.", "84.XC.979 1 0 2 8", "84.XC.1158.398") and modern library/institution ownership stamps (e.g., "Glencoe Public Library") from catalogNumber, publisher, and locationOriginal. Only use original stereoview publisher numbers (e.g., "No. 433", "27828", "P189") for catalogNumber.
 
     REQUIRED JSON TEMPLATE:
     {"schemaVersion":1,"catalogNumber":null,"seriesName":null,"titleOriginal":null,"titleJa":null,"captionSummaryJa":null,"locationOriginal":null,"countryISO":null,"dateRange":{"startYear":null,"endYear":null,"circa":false,"basis":null},"publisher":{"name":null,"offices":[],"patentOrCopyright":null},"subjects":[],"languageDetected":"en","ocrCorrections":[],"evidence":{"titleSpan":null,"dateSpan":null,"publisherSpan":null,"locationSpan":null}}
@@ -346,6 +350,7 @@ public enum ArchivalOCRPromptBuilder {
     - Invalides / Grand Palais -> アンヴァリッド / グラン・パレ
     Rules:
     - Preserve all factual details, dates, measurements, and paragraph breaks without omission.
+    - Ignore and omit modern museum accession numbers (e.g., "84.XC.729", "84.XC.979 1028") and modern library/institution ownership stamps (e.g., "Glencoe Public Library").
     - Use ONLY Japanese (Kanji, Hiragana, Katakana), ASCII digits/punctuation, and original Latin proper nouns when helpful. NEVER output Thai, Cyrillic, Devanagari, or unrelated scripts.
     - Output ONLY the translated Japanese text with no headings or explanations.
     """
@@ -524,8 +529,12 @@ public enum ArchivalOCRMetadataDecoder {
         // 2) モデルが FRONT_MARGIN_LEFT/RIGHT の出版社スローガンや誤読語を titleOriginal へ誤流用した場合
         //    （例: 1s47955u の "Manuractuan and Pellishors"）、FRONT_CAPTION から抽出したクリーンタイトルへ差し替え
         //    （source: "deterministic_front_caption_override"）、誤ったマージン訳である可能性の高い titleJa をクリアする。
-        if let rawCaption = sourceInput?.frontCaption {
-            let normalizedCaption = ArchivalOCRTextNormalizer.normalizeLineBreaks(rawCaption)
+        // 3) FRONT_CAPTION が空の場合:
+        //    - VERSO_BODY も空 -> titleOriginal / titleJa を必ず nil（マージン語流用を完全防止）
+        //    - VERSO_BODY がシリーズ一覧表 -> titleOriginal / titleJa を必ず nil（seriesName / publisher / locationOriginal / countryISO は保持）
+        if let srcInput = sourceInput {
+            let normalizedCaption = ArchivalOCRTextNormalizer.normalizeLineBreaks(srcInput.frontCaption)
+            let normalizedVerso = ArchivalOCRTextNormalizer.normalizeLineBreaks(srcInput.versoBody)
             if !normalizedCaption.isEmpty {
                 if titleOriginal == nil {
                     let extracted = extractCleanTitleFromFrontCaption(
@@ -543,7 +552,7 @@ public enum ArchivalOCRMetadataDecoder {
                           isLikelyBorrowedFromMargin(
                               title: currentTitle,
                               frontCaption: normalizedCaption,
-                              margins: [sourceInput?.frontMarginLeft ?? "", sourceInput?.frontMarginRight ?? ""]
+                              margins: [srcInput.frontMarginLeft, srcInput.frontMarginRight]
                           ) {
                     let previousWrongTitle = currentTitle
                     titleOriginal = cleanedCaptionTitle
@@ -553,7 +562,45 @@ public enum ArchivalOCRMetadataDecoder {
                     ocrCorrections.append("titleOriginal <- FRONT_CAPTION (replaced margin text: \(previousWrongTitle))")
                     marginTitleOverrideReason = "titleOriginal ('\(previousWrongTitle)') came from FRONT_MARGIN instead of FRONT_CAPTION; use '\(cleanedCaptionTitle)' and provide its Japanese translation in titleJa"
                 }
+            } else if normalizedVerso.isEmpty {
+                // FRONT_CAPTION も VERSO_BODY も空 -> マージン語が titleOriginal に混入していたら強制クリア
+                if let strayTitle = titleOriginal {
+                    titleOriginal = nil
+                    titleJa = nil
+                    titleOriginalSource = nil
+                    ocrCorrections.append("cleared stray titleOriginal without FRONT_CAPTION/VERSO_BODY: \(strayTitle)")
+                }
+            } else if ArchivalVersoTextPreprocessor.isLikelyCatalogList(srcInput.versoBody) {
+                // 裏面がシリーズ全点一覧表かつ表面キャプション空 -> 個別タイトルのみ強制クリア（seriesName/publisher/location/countryISO は保持）
+                if let listTitle = titleOriginal {
+                    titleOriginal = nil
+                    titleJa = nil
+                    titleOriginalSource = nil
+                    ocrCorrections.append("cleared catalog-list titleOriginal without FRONT_CAPTION: \(listTitle)")
+                }
             }
+        }
+
+        // 美術館アクセッション番号・現代図書館スタンプのポストバリデーション除外
+        var cleanedCatalogNumber = catalogNumber
+        if let cat = cleanedCatalogNumber, ArchivalVersoTextPreprocessor.isMuseumAccessionNumber(cat) {
+            cleanedCatalogNumber = nil
+            ocrCorrections.append("removed museum accession number from catalogNumber: \(cat)")
+        }
+
+        var cleanedPublisher = publisher
+        if var pub = cleanedPublisher, let pubName = pub.name,
+           ArchivalVersoTextPreprocessor.isInstitutionalLibraryStamp(pubName) {
+            ocrCorrections.append("removed library/institution stamp from publisher: \(pubName)")
+            pub.name = nil
+            cleanedPublisher = (pub.offices.isEmpty && pub.patentOrCopyright == nil) ? nil : pub
+        }
+
+        var cleanedLocation = locationOriginal
+        if let loc = cleanedLocation,
+           ArchivalVersoTextPreprocessor.isInstitutionalLibraryStamp(loc) || ArchivalVersoTextPreprocessor.isMuseumAccessionNumber(loc) {
+            ocrCorrections.append("removed institutional stamp from locationOriginal: \(loc)")
+            cleanedLocation = nil
         }
 
         // evidence
@@ -562,24 +609,24 @@ public enum ArchivalOCRMetadataDecoder {
         let evidence = VersoArchivalMetadata.Evidence(
             titleSpan: (titleOriginalSource == "deterministic_front_caption_override")
                 ? titleOriginal
-                : (nonEmptyString(evDict["titleSpan"]) ?? (isDeterministicTitle ? titleOriginal : nil)),
+                : (titleOriginal == nil ? nil : (nonEmptyString(evDict["titleSpan"]) ?? (isDeterministicTitle ? titleOriginal : nil))),
             dateSpan: nonEmptyString(evDict["dateSpan"]),
-            publisherSpan: nonEmptyString(evDict["publisherSpan"]),
-            locationSpan: nonEmptyString(evDict["locationSpan"])
+            publisherSpan: cleanedPublisher == nil ? nil : nonEmptyString(evDict["publisherSpan"]),
+            locationSpan: cleanedLocation == nil ? nil : nonEmptyString(evDict["locationSpan"])
         )
 
         let metadata = VersoArchivalMetadata(
             schemaVersion: schemaVersion,
-            catalogNumber: catalogNumber,
+            catalogNumber: cleanedCatalogNumber,
             seriesName: seriesName,
             titleOriginal: titleOriginal,
             titleOriginalSource: titleOriginalSource,
             titleJa: titleJa,
             captionSummaryJa: captionSummaryJa,
-            locationOriginal: locationOriginal,
+            locationOriginal: cleanedLocation,
             countryISO: countryISO,
             dateRange: dateRange,
-            publisher: publisher,
+            publisher: cleanedPublisher,
             subjects: subjects,
             languageDetected: languageDetected,
             ocrCorrections: ocrCorrections,
@@ -819,6 +866,358 @@ public enum ArchivalOCRMetadataDecoder {
     }
 }
 
+// MARK: - Verso Text Preprocessor (Catalog List / Multilingual Band / Institutional Noise / Pass 2 Chunking)
+
+/// 裏面（Verso）OCR 生テキストの前処理・品質保護ユーティリティ。
+/// - シリーズ全点一覧表（番号付き／番号なし多段／ditto 記号／"underlined" 定型文）の決定論的判定
+/// - Keystone / Underwood 6 ヶ国語タイトル帯（キリル文字含む）の分離除外
+/// - 美術館アクセッション番号（例: `84.XC.729.`, `84.XC.979 1 0 2 8`）および現代図書館スタンプの除外
+/// - Pass 2 超長文（2,200 文字超）の空行区切り最大 2 チャンク分割
+public enum ArchivalVersoTextPreprocessor {
+    public struct FilteredVersoResult: Sendable, Equatable {
+        public let primaryBody: String
+        public let strippedMultilingualBand: String?
+        public let strippedInstitutionalNoise: [String]
+        public let isLikelyCatalogList: Bool
+
+        public init(
+            primaryBody: String,
+            strippedMultilingualBand: String? = nil,
+            strippedInstitutionalNoise: [String] = [],
+            isLikelyCatalogList: Bool = false
+        ) {
+            self.primaryBody = primaryBody
+            self.strippedMultilingualBand = strippedMultilingualBand
+            self.strippedInstitutionalNoise = strippedInstitutionalNoise
+            self.isLikelyCatalogList = isLikelyCatalogList
+        }
+    }
+
+    private static let accessionNumberPattern = #"\b\d{2}\.[A-Z]{2,4}\.\d+(?:[\.\s]+\d+)*\.?"#
+    private static let libraryStampPattern = #"\b[A-Za-z][A-Za-z\.\-\s]{1,40}\b(?:Public Library|University Library|Museum of Art|Historical Society|Library of Congress|Getty Museum)\b"#
+
+    /// 美術館の現代アクセッション番号（例: `84.XC.729.`, `84.XC.979 1 0 2 8`, `84.XC.1158.398`）かを判定する。
+    /// 本来のカード発行番号（`No. 433`, `27828`, `P189` 等）は絶対に一致しない。
+    public static func isMuseumAccessionNumber(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let regex = try? NSRegularExpression(pattern: accessionNumberPattern, options: []) else {
+            return false
+        }
+        let ns = trimmed as NSString
+        guard let m = regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) else {
+            return false
+        }
+        // 全体または大部分がアクセッション番号で構成されている場合
+        return m.range.length >= max(6, trimmed.count - 4)
+    }
+
+    /// 現代の図書館・美術館所蔵スタンプ（例: `Glencoe Public Library`）かを判定する
+    public static func isInstitutionalLibraryStamp(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let regex = try? NSRegularExpression(pattern: libraryStampPattern, options: [.caseInsensitive]) else {
+            return false
+        }
+        let ns = trimmed as NSString
+        return regex.firstMatch(in: trimmed, range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    /// テキストから美術館アクセッション番号・現代図書館スタンプを除去し、除去済み断片とクリーン文字列を返す
+    public static func stripInstitutionalNoise(from text: String) -> (cleaned: String, stripped: [String]) {
+        let unified = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let accRegex = try? NSRegularExpression(pattern: accessionNumberPattern, options: [])
+        let libRegex = try? NSRegularExpression(pattern: libraryStampPattern, options: [.caseInsensitive])
+
+        var stripped: [String] = []
+        var keptLines: [String] = []
+
+        for rawLine in unified.components(separatedBy: "\n") {
+            var line = rawLine
+            for regex in [accRegex, libRegex].compactMap({ $0 }) {
+                let ns = line as NSString
+                let matches = regex.matches(in: line, range: NSRange(location: 0, length: ns.length))
+                for m in matches.reversed() {
+                    let hit = ns.substring(with: m.range).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !hit.isEmpty { stripped.append(hit) }
+                    line = (line as NSString).replacingCharacters(in: m.range, with: " ")
+                }
+            }
+            let collapsed = line
+                .replacingOccurrences(of: #"[ \t]{2,}"#, with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+            // 元々空行だった場合は段落区切りとして保持、ノイズ除去の結果空になった行は落とす
+            if rawLine.trimmingCharacters(in: .whitespaces).isEmpty {
+                keptLines.append("")
+            } else if !collapsed.isEmpty {
+                keptLines.append(collapsed)
+            }
+        }
+
+        let joined = keptLines.joined(separator: "\n")
+            .replacingOccurrences(of: #"\n{3,}"#, with: "\n\n", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return (joined, stripped)
+    }
+
+    /// 裏面テキストが「複数アイテムのシリーズ全点一覧表（Catalog List）」であるかを 4 指標で決定論的に判定する：
+    /// (a) 連番リスト行が 3 行以上
+    /// (b) `"subject ... underlined"` / `"marked"` / `"list of views"` 等の定型文
+    /// (c) ditto 記号（`“ “` / `" "` / `,,` 等）の反復
+    /// (d) 短行多段羅列＋散文ピリオド終端の欠如
+    public static func isLikelyCatalogList(_ versoBody: String) -> Bool {
+        let unified = versoBody
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+        let nonEmptyLines = unified
+            .components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        guard nonEmptyLines.count >= 3 else { return false }
+
+        let lowerAll = unified.lowercased()
+
+        // (b) 定型文チェック
+        let phrasePatterns = [
+            #"subject\s+(?:published\s+)?(?:on\s+this\s+card\s+)?is\s+(?:underlined|marked|checked)"#,
+            #"view\s+(?:on\s+this\s+card\s+)?is\s+(?:underlined|marked)"#,
+            #"\b(?:complete\s+)?list\s+of\s+(?:stereoscopic\s+)?views\b"#,
+            #"\bviews\s+in\s+this\s+series\b"#
+        ]
+        for pat in phrasePatterns {
+            if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]),
+               regex.firstMatch(in: lowerAll, range: NSRange(location: 0, length: (lowerAll as NSString).length)) != nil {
+                return true
+            }
+        }
+
+        // (a) 連番リスト行（3 行以上・異なる番号が 3 種以上）
+        let numberedLineRegex = try? NSRegularExpression(
+            pattern: #"^(?:No\.?\s*|Nr\.?\s*|\()?(\d{1,5})(?:\)|\.|\s)\s*(?:[A-Za-z“"„”])"#,
+            options: [.caseInsensitive]
+        )
+        var numberedItems = Set<Int>()
+        for line in nonEmptyLines {
+            guard line.count <= 90, let regex = numberedLineRegex else { continue }
+            let ns = line as NSString
+            if let m = regex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)),
+               m.range(at: 1).location != NSNotFound,
+               let num = Int(ns.substring(with: m.range(at: 1))) {
+                // 歴史年号単体（例: 1860）だけの行を避けつつ連番リストを拾う
+                if !(1840...1960).contains(num) || numberedItems.contains(num - 1) || numberedItems.contains(num + 1) {
+                    numberedItems.insert(num)
+                }
+            }
+        }
+        if numberedItems.count >= 3 {
+            return true
+        }
+
+        // (c) ditto 記号の反復（2 行以上）
+        let dittoRegex = try? NSRegularExpression(
+            pattern: #"(?:[“”"„″]\s+[“”"„″]|,,\s+,,|^\s*[“”"„″]\s+(?:from|of|at|in|on|and)\b)"#,
+            options: [.caseInsensitive]
+        )
+        var dittoLines = 0
+        for line in nonEmptyLines {
+            if let regex = dittoRegex,
+               regex.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)) != nil {
+                dittoLines += 1
+            }
+        }
+        if dittoLines >= 2 {
+            return true
+        }
+
+        // (d) 短行多段羅列＋散文ピリオド終端の欠如（番号なし 3 段組一覧表等）
+        if nonEmptyLines.count >= 10 {
+            let shortLineCount = nonEmptyLines.filter { $0.count <= 48 }.count
+            let longProseSentenceCount = nonEmptyLines.filter { line in
+                line.count >= 65 && (line.hasSuffix(".") || line.hasSuffix("?") || line.hasSuffix("!"))
+            }.count
+            let shortRatio = Double(shortLineCount) / Double(nonEmptyLines.count)
+            if shortRatio >= 0.70 && longProseSentenceCount <= 1 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Pass 2 投入前フィルタ：Keystone / Underwood 等の 6 ヶ国語タイトル帯（キリル文字含む）と
+    /// 現代美術館アクセッション番号・図書館スタンプを分離除外し、解説本文を優先抽出する。
+    public static func filterForTranslation(_ versoBody: String) -> FilteredVersoResult {
+        let isCatalog = isLikelyCatalogList(versoBody)
+        let (noiseCleaned, strippedNoise) = stripInstitutionalNoise(from: versoBody)
+
+        let rawLines = noiseCleaned
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n")
+
+        // 1. キリル文字を含む行をマーク
+        func containsCyrillic(_ s: String) -> Bool {
+            s.unicodeScalars.contains { (0x0400...0x04FF).contains($0.value) }
+        }
+
+        // 2. 6 ヶ国語タイトル帯の非英語短行（仏・独・西・瑞）らしさを判定
+        let foreignMarkers = [
+            "station à", "vue de", "église", "cathédrale", "château",
+            "signalstation", "ansicht", "straße", "kirche", "konföderierten", "konfoderierten",
+            "estación", "vista de", "iglesia", "confederada", "monte ",
+            "gemensam", "kyrka", "utsikt", "svenska"
+        ]
+        let nonEnglishDiacritics = CharacterSet(charactersIn: "àáâãäåçèéêëìíîïñòóôõöùúûüýÿÀÁÂÃÄÅÇÈÉÊËÌÍÎÏÑÒÓÔÕÖÙÚÛÜÝß")
+
+        func isLikelyMultilingualTitleLine(_ line: String) -> Bool {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { return false }
+            if containsCyrillic(trimmed) { return true }
+            // 長い散文は対象外
+            guard trimmed.count <= 110 else { return false }
+            let lower = trimmed.lowercased()
+            if foreignMarkers.contains(where: { lower.contains($0) }) {
+                return true
+            }
+            // アクセント文字を含み、かつ英文の冠詞・前置詞が少ない短行
+            if trimmed.rangeOfCharacter(from: nonEnglishDiacritics) != nil {
+                let englishStopwords = [" the ", " that ", " which ", " with ", " from ", " where ", " there "]
+                if !englishStopwords.contains(where: { lower.contains($0) }) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        // 各行のインデックスから「多言語タイトル帯」領域を特定する
+        var multilingualIndices = Set<Int>()
+        for (idx, line) in rawLines.enumerated() {
+            if containsCyrillic(line) {
+                multilingualIndices.insert(idx)
+            }
+        }
+
+        // 末尾側（または From Descriptive Bulletin / Copyright 行以降）に非英語短行が 2 行以上連なるブロックを帯として分離
+        var bandAnchorIdx: Int? = nil
+        for (idx, line) in rawLines.enumerated() {
+            let lower = line.lowercased()
+            if lower.contains("from descriptive bulletin") || lower.contains("copyrighted") || lower.contains("copyright by") {
+                bandAnchorIdx = idx
+            }
+        }
+
+        let scanStart = bandAnchorIdx.map { $0 + 1 } ?? max(0, rawLines.count - 14)
+        if scanStart < rawLines.count {
+            var candidateIndices: [Int] = []
+            var nonEmptyChecked = 0
+            for idx in scanStart..<rawLines.count {
+                let t = rawLines[idx].trimmingCharacters(in: .whitespaces)
+                if t.isEmpty { continue }
+                nonEmptyChecked += 1
+                if isLikelyMultilingualTitleLine(t) {
+                    candidateIndices.append(idx)
+                }
+            }
+            // キリル文字が 1 行以上ある、または非英語タイトル行が 2 行以上ある場合、帯全体（直前の反復英語タイトル行含む）を分離
+            let hasCyrillicInTail = candidateIndices.contains { containsCyrillic(rawLines[$0]) }
+            if hasCyrillicInTail || candidateIndices.count >= 2 {
+                if let firstMulti = candidateIndices.first {
+                    // 直前に英語タイトル行が 1〜2 行だけある場合（Keystone/Underwood 6 ヶ国語帯の 1 行目＝英語）も帯に含める
+                    var bandStart = firstMulti
+                    if let anchor = bandAnchorIdx, firstMulti > anchor + 1 {
+                        // anchor 直後から firstMulti の間が短いタイトル行（1〜2 行）だけならそこも帯に含める
+                        let between = (anchor + 1)..<firstMulti
+                        let nonEmptyBetween = between.filter { !rawLines[$0].trimmingCharacters(in: .whitespaces).isEmpty }
+                        if !nonEmptyBetween.isEmpty && nonEmptyBetween.count <= 2 &&
+                            nonEmptyBetween.allSatisfy({ rawLines[$0].trimmingCharacters(in: .whitespaces).count <= 100 }) {
+                            bandStart = nonEmptyBetween.first!
+                        }
+                    }
+                    for idx in bandStart..<rawLines.count {
+                        if !rawLines[idx].trimmingCharacters(in: .whitespaces).isEmpty {
+                            multilingualIndices.insert(idx)
+                        }
+                    }
+                }
+            }
+            _ = nonEmptyChecked
+        }
+
+        var kept: [String] = []
+        var strippedBand: [String] = []
+        for (idx, line) in rawLines.enumerated() {
+            if multilingualIndices.contains(idx) {
+                let t = line.trimmingCharacters(in: .whitespaces)
+                if !t.isEmpty { strippedBand.append(t) }
+            } else {
+                kept.append(line)
+            }
+        }
+
+        let cleanedBody = ArchivalOCRTextNormalizer.normalizeLineBreaks(kept.joined(separator: "\n"))
+        let bandString = strippedBand.isEmpty ? nil : strippedBand.joined(separator: "\n")
+
+        return FilteredVersoResult(
+            primaryBody: cleanedBody,
+            strippedMultilingualBand: bandString,
+            strippedInstitutionalNoise: strippedNoise,
+            isLikelyCatalogList: isCatalog
+        )
+    }
+
+    /// Pass 2 向けの超長文チャンク分割（既定 2,200 文字超で空行区切り最大 2 チャンクへ安全分割）
+    public static func splitForPass2IfNeeded(_ text: String, maxCharsPerChunk: Int = 2200) -> [String] {
+        let normalized = ArchivalOCRTextNormalizer.normalizeLineBreaks(text)
+        guard !normalized.isEmpty else { return [] }
+        guard normalized.count > maxCharsPerChunk else { return [normalized] }
+
+        // 1. 空行（段落）境界で中央に最も近い分割点を探す
+        let paragraphs = normalized.components(separatedBy: "\n\n").filter { !$0.isEmpty }
+        if paragraphs.count >= 2 {
+            let target = normalized.count / 2
+            var bestSplit = 1
+            var bestDiff = Int.max
+            var running = 0
+            for i in 0..<(paragraphs.count - 1) {
+                running += paragraphs[i].count + (i > 0 ? 2 : 0)
+                let diff = abs(running - target)
+                if diff < bestDiff {
+                    bestDiff = diff
+                    bestSplit = i + 1
+                }
+            }
+            let first = paragraphs[0..<bestSplit].joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            let second = paragraphs[bestSplit...].joined(separator: "\n\n").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !first.isEmpty && !second.isEmpty {
+                return [first, second]
+            }
+        }
+
+        // 2. 単一段落の場合は文末ピリオド（". "）で中央に最も近い分割点を探す
+        let midpoint = normalized.count / 2
+        let chars = Array(normalized)
+        var bestIdx: Int? = nil
+        var bestDist = Int.max
+        for i in 1..<(chars.count - 1) {
+            if (chars[i] == "." || chars[i] == "?" || chars[i] == "!") && chars[i + 1] == " " {
+                let dist = abs(i - midpoint)
+                if dist < bestDist {
+                    bestDist = dist
+                    bestIdx = i + 1
+                }
+            }
+        }
+        let splitAt = bestIdx ?? midpoint
+        let left = String(chars[0..<splitAt]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let right = String(chars[splitAt...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if left.isEmpty { return [right] }
+        if right.isEmpty { return [left] }
+        return [left, right]
+    }
+}
+
 // MARK: - Pass 2 Unexpected Unicode Script Detector
 
 public struct UnexpectedUnicodeScriptHit: Sendable, Equatable, Codable {
@@ -935,7 +1334,8 @@ public enum ArchivalTranslationInputValidator {
         input: ArchivalOCRInput,
         metadata: VersoArchivalMetadata? = nil
     ) -> ValidationResult {
-        let verso = ArchivalOCRTextNormalizer.normalizeLineBreaks(input.versoBody)
+        let filteredVerso = ArchivalVersoTextPreprocessor.filterForTranslation(input.versoBody)
+        let verso = filteredVerso.primaryBody
         let caption = ArchivalOCRTextNormalizer.normalizeLineBreaks(input.frontCaption)
         let titleOrig = metadata?.titleOriginal?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
@@ -1014,7 +1414,16 @@ public enum RuleBasedArchivalOCRParser {
     ]
 
     public static func parse(_ input: ArchivalOCRInput) -> VersoArchivalMetadata {
-        let joined = input.formattedLabeledText()
+        let noiseFreeVerso = ArchivalVersoTextPreprocessor.stripInstitutionalNoise(from: input.versoBody).cleaned
+        let isCatalogList = ArchivalVersoTextPreprocessor.isLikelyCatalogList(input.versoBody)
+        let sanitizedInput = ArchivalOCRInput(
+            frontMarginLeft: ArchivalVersoTextPreprocessor.stripInstitutionalNoise(from: input.frontMarginLeft).cleaned,
+            frontMarginRight: ArchivalVersoTextPreprocessor.stripInstitutionalNoise(from: input.frontMarginRight).cleaned,
+            frontTopCenter: ArchivalVersoTextPreprocessor.stripInstitutionalNoise(from: input.frontTopCenter).cleaned,
+            frontCaption: ArchivalVersoTextPreprocessor.stripInstitutionalNoise(from: input.frontCaption).cleaned,
+            versoBody: noiseFreeVerso
+        )
+        let joined = sanitizedInput.formattedLabeledText()
         let lower = joined.lowercased()
 
         // 出版社推定
@@ -1040,14 +1449,48 @@ public enum RuleBasedArchivalOCRParser {
             }
         }
 
-        // カタログ番号推定
+        // カタログ番号推定（表面キャプション優先、空なら非一覧表の裏面先頭から No. XXX / P189 / 27828 を抽出）
         var catalogNumber: String? = nil
-        let caption = input.frontCaption.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let catRegex = try? NSRegularExpression(pattern: #"^(?:\((\d{1,6})\)|Nr\.?\s*(\d{1,6})|(\d{2,6})[\.\s—\-])"#),
-           let m = catRegex.firstMatch(in: caption, range: NSRange(location: 0, length: (caption as NSString).length)) {
-            for g in 1...3 where m.range(at: g).location != NSNotFound {
-                catalogNumber = (caption as NSString).substring(with: m.range(at: g))
-                break
+        let caption = sanitizedInput.frontCaption.trimmingCharacters(in: .whitespacesAndNewlines)
+        let catSource = !caption.isEmpty ? caption : (isCatalogList ? "" : noiseFreeVerso)
+        if !catSource.isEmpty {
+            let ns = catSource as NSString
+            let fullRange = NSRange(location: 0, length: ns.length)
+            // 1. 明示的 "No. 433" / "Nr. 42"（行頭・行中どちらも許容）
+            if let explicitNoRegex = try? NSRegularExpression(pattern: #"\b(?:No\.?|Nr\.?)\s*(\d{1,6})\b"#, options: [.caseInsensitive]),
+               let m = explicitNoRegex.firstMatch(in: catSource, range: fullRange),
+               m.range(at: 1).location != NSNotFound {
+                let candidate = ns.substring(with: m.range(at: 1))
+                if !ArchivalVersoTextPreprocessor.isMuseumAccessionNumber(candidate) {
+                    catalogNumber = candidate
+                }
+            }
+            // 2. 行頭の "(42)" / "P189—" / "27828"
+            if catalogNumber == nil,
+               let headCatRegex = try? NSRegularExpression(pattern: #"(?:^|\n)\s*(?:\((\d{1,6})\)|([A-Z]?\d{2,6})(?:[\.\s—–\-]|$))"#),
+               let m = headCatRegex.firstMatch(in: catSource, range: fullRange) {
+                for g in 1...2 where m.range(at: g).location != NSNotFound {
+                    let candidate = ns.substring(with: m.range(at: g))
+                    if !ArchivalVersoTextPreprocessor.isMuseumAccessionNumber(candidate) {
+                        catalogNumber = candidate
+                        break
+                    }
+                }
+            }
+        }
+
+        // タイトル推定（ルール 5 の 3 段階に準拠）
+        var titleOriginal: String? = nil
+        if !caption.isEmpty {
+            titleOriginal = caption
+        } else if !noiseFreeVerso.isEmpty && !isCatalogList {
+            // 非一覧表の裏面から先頭の明確な見出し行を補完
+            let lines = noiseFreeVerso
+                .components(separatedBy: "\n")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            if let heading = lines.first(where: { $0.count >= 6 && !ArchivalVersoTextPreprocessor.isMuseumAccessionNumber($0) }) {
+                titleOriginal = heading
             }
         }
 
@@ -1062,8 +1505,8 @@ public enum RuleBasedArchivalOCRParser {
             schemaVersion: 1,
             catalogNumber: catalogNumber,
             seriesName: nil,
-            titleOriginal: caption.isEmpty ? nil : caption,
-            titleOriginalSource: caption.isEmpty ? nil : "rule_based",
+            titleOriginal: titleOriginal,
+            titleOriginalSource: titleOriginal == nil ? nil : "rule_based",
             titleJa: nil,
             captionSummaryJa: nil,
             locationOriginal: nil,
@@ -1074,7 +1517,7 @@ public enum RuleBasedArchivalOCRParser {
             languageDetected: nil,
             ocrCorrections: [],
             evidence: VersoArchivalMetadata.Evidence(
-                titleSpan: caption.isEmpty ? nil : caption,
+                titleSpan: titleOriginal,
                 dateSpan: dateSpan,
                 publisherSpan: pubName,
                 locationSpan: nil

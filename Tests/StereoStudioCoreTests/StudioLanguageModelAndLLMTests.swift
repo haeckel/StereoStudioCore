@@ -661,4 +661,227 @@ final class StudioLanguageModelAndLLMTests: XCTestCase {
         XCTAssertEqual(decodedRepaired.publisher?.offices, ["foo", "bar"])
         XCTAssertEqual(decodedRepaired.subjects, ["foo", "bar"])
     }
+
+    // MARK: - Phase B (Step 1): Verso Rules, Catalog List, Institutional Noise & Pass 2 Chunking
+
+    func testPass1Rule5ThreeTierTitleExtractionAndCatalogListGuard() throws {
+        // 1) FRONT_CAPTION 非空 -> 表面優先
+        let frontInput = ArchivalOCRInput(
+            frontMarginLeft: "Keystone View Company",
+            frontCaption: "16648 The Full Moon",
+            versoBody: "16648\nTHE FULL MOON\nThis stereograph shows clearly that the moon is an almost perfect sphere."
+        )
+        let frontJSON = """
+        {"schemaVersion":1,"catalogNumber":"16648","seriesName":null,"titleOriginal":"The Full Moon","titleJa":"満月","captionSummaryJa":"満月の立体写真。","locationOriginal":null,"countryISO":null,"dateRange":{"startYear":null,"endYear":null,"circa":false,"basis":null},"publisher":{"name":"Keystone View Company","offices":[],"patentOrCopyright":null},"subjects":["Full Moon"],"languageDetected":"en","ocrCorrections":[],"evidence":{"titleSpan":"16648 The Full Moon","dateSpan":null,"publisherSpan":"Keystone View Company","locationSpan":null}}
+        """
+        let decodedFront = try ArchivalOCRMetadataDecoder.decodeAndValidate(rawOutput: frontJSON, sourceInput: frontInput)
+        XCTAssertEqual(decodedFront.titleOriginal, "The Full Moon")
+        XCTAssertEqual(decodedFront.titleJa, "満月")
+
+        // 2) FRONT_CAPTION 空 かつ VERSO_BODY 非空（E. Anthony 貼付紙ラベル・非一覧表）-> 裏面タイトル抽出可
+        let versoLabelInput = ArchivalOCRInput(
+            frontCaption: "",
+            versoBody: """
+            ANTHONY'S INSTANTANEOUS VIEWS, No. 433.
+            FOURTH OF JULY IN AND ABOUT NEW YORK.
+            The Highlanders marching in Tryon Row, July 4th, 1860.
+            Published by E. Anthony, 501 Broadway, New-York.
+            """
+        )
+        XCTAssertFalse(ArchivalVersoTextPreprocessor.isLikelyCatalogList(versoLabelInput.versoBody))
+        let versoLabelJSON = """
+        {"schemaVersion":1,"catalogNumber":"433","seriesName":"Anthony's Instantaneous Views","titleOriginal":"The Highlanders marching in Tryon Row, July 4th, 1860","titleJa":"1860年7月4日、トライオン・ロウを行進するハイランダーズ","captionSummaryJa":"1860年独立記念日にニューヨークを行進する兵士たち。","locationOriginal":"New York","countryISO":"US","dateRange":{"startYear":1860,"endYear":null,"circa":false,"basis":"July 4th, 1860"},"publisher":{"name":"E. Anthony","offices":["501 Broadway, New-York"],"patentOrCopyright":null},"subjects":["Fourth of July","New York"],"languageDetected":"en","ocrCorrections":[],"evidence":{"titleSpan":"The Highlanders marching in Tryon Row","dateSpan":"July 4th, 1860","publisherSpan":"E. Anthony","locationSpan":"New York"}}
+        """
+        let decodedLabel = try ArchivalOCRMetadataDecoder.decodeAndValidate(rawOutput: versoLabelJSON, sourceInput: versoLabelInput)
+        XCTAssertEqual(decodedLabel.titleOriginal, "The Highlanders marching in Tryon Row, July 4th, 1860")
+        XCTAssertEqual(decodedLabel.titleJa, "1860年7月4日、トライオン・ロウを行進するハイランダーズ")
+        XCTAssertEqual(decodedLabel.catalogNumber, "433")
+
+        // 3) FRONT_CAPTION 空 かつ VERSO_BODY がシリーズ一覧表 -> titleOriginal/titleJa のみ強制 nil、seriesName/publisher/location/countryISO は保持
+        let numberedCatalogVerso = """
+        Catskill Mountain Scenery.
+        FIRST SERIES.
+        200 Mountain House.
+        201 Laurel House.
+        202 Cauterskill Falls.
+        203 Cauterskill Fall, (Upper Fall.)
+        204 “ “ from above the Steps.
+        The subject published on this Card is underlined.
+        PHOTOGRAPHED BY J. LOEFFLER, Tompkinsville, Staten Island, N. Y.
+        """
+        let catalogInput = ArchivalOCRInput(frontCaption: "", versoBody: numberedCatalogVerso)
+        XCTAssertTrue(ArchivalVersoTextPreprocessor.isLikelyCatalogList(numberedCatalogVerso))
+        let wrongCatalogJSON = """
+        {"schemaVersion":1,"catalogNumber":null,"seriesName":"Catskill Mountain Scenery - First Series","titleOriginal":"Mountain House","titleJa":"マウンテン・ハウス","captionSummaryJa":"キャッツキル山地のシリーズ目録。","locationOriginal":"Catskill Mountains, New York","countryISO":"US","dateRange":{"startYear":null,"endYear":null,"circa":false,"basis":null},"publisher":{"name":"J. Loeffler","offices":["Tompkinsville, Staten Island, N. Y."],"patentOrCopyright":null},"subjects":["Catskill Mountains"],"languageDetected":"en","ocrCorrections":[],"evidence":{"titleSpan":"200 Mountain House.","dateSpan":null,"publisherSpan":"J. LOEFFLER","locationSpan":"Catskill Mountain"}}
+        """
+        let decodedCatalog = try ArchivalOCRMetadataDecoder.decodeAndValidate(rawOutput: wrongCatalogJSON, sourceInput: catalogInput)
+        XCTAssertNil(decodedCatalog.titleOriginal)
+        XCTAssertNil(decodedCatalog.titleJa)
+        XCTAssertEqual(decodedCatalog.seriesName, "Catskill Mountain Scenery - First Series")
+        XCTAssertEqual(decodedCatalog.publisher?.name, "J. Loeffler")
+        XCTAssertEqual(decodedCatalog.locationOriginal, "Catskill Mountains, New York")
+        XCTAssertEqual(decodedCatalog.countryISO, "US")
+
+        // 4) FRONT_CAPTION・VERSO_BODY 両方空（マージンのみ）-> マージン語が混入しても titleOriginal/titleJa を強制 nil
+        let marginsOnlyInput = ArchivalOCRInput(
+            frontMarginLeft: "Underwood & Underwood, Publishers.",
+            frontMarginRight: "New York, London, Toronto-Canada."
+        )
+        let wrongMarginJSON = """
+        {"schemaVersion":1,"catalogNumber":null,"seriesName":null,"titleOriginal":"Underwood & Underwood, Publishers","titleJa":"アンダーウッド出版社","captionSummaryJa":null,"locationOriginal":null,"countryISO":null,"dateRange":{"startYear":null,"endYear":null,"circa":false,"basis":null},"publisher":{"name":"Underwood & Underwood","offices":["New York"],"patentOrCopyright":null},"subjects":[],"languageDetected":"en","ocrCorrections":[],"evidence":{}}
+        """
+        let decodedMarginsOnly = try ArchivalOCRMetadataDecoder.decodeAndValidate(rawOutput: wrongMarginJSON, sourceInput: marginsOnlyInput)
+        XCTAssertNil(decodedMarginsOnly.titleOriginal)
+        XCTAssertNil(decodedMarginsOnly.titleJa)
+        XCTAssertEqual(decodedMarginsOnly.publisher?.name, "Underwood & Underwood")
+    }
+
+    func testUnnumberedMultiColumnCatalogListWithDittoMarksDetection() {
+        let unnumberedThreeColVerso = """
+        STEREOSCOPIC VIEWS, PROVINCETOWN, MASS.
+        Provincetown, from High Pole Hill.
+        “ “ from Mt. Gilboa.
+        “ “ from Steamboat wharf.
+        “ “ from Miller's Hill.
+        Pilgrim House.
+        Centenary Church.
+        Masonic Hall.
+        Sun Fish.
+        Mackerel.
+        Steamboat Wharf.
+        Finback Whale.
+        “ Whale, cutting off Blubber.
+        “ Whale, and Boat.
+        Blackfish, (fourteen different views.)
+        F. Percy Goss, Printer.
+        """
+        XCTAssertTrue(ArchivalVersoTextPreprocessor.isLikelyCatalogList(unnumberedThreeColVerso))
+
+        // 通常の散文解説裏面は誤爆しないこと
+        let normalProseVerso = """
+        27828
+        THE NEW AGE IN COPENHAGEN—GRUNDTVIGS CHURCH
+        In the northwestern part of the city of Copenhagen, between Bispebjerg Cemetery and the Bispebjerg Hospital grounds lies a community of homes from the center of which is rising this modern structure, the New Church, one of the architectural attractions of Europe and of Copenhagen.
+        Copyright by Keystone View Company
+        """
+        XCTAssertFalse(ArchivalVersoTextPreprocessor.isLikelyCatalogList(normalProseVerso))
+    }
+
+    func testMuseumAccessionNumbersAndLibraryStampsExcludedWithoutHarmingOriginalCatalogNumbers() throws {
+        // アクセッション番号判定
+        XCTAssertTrue(ArchivalVersoTextPreprocessor.isMuseumAccessionNumber("84.XC.729."))
+        XCTAssertTrue(ArchivalVersoTextPreprocessor.isMuseumAccessionNumber("84.XC.979 1 0 2 8"))
+        XCTAssertTrue(ArchivalVersoTextPreprocessor.isMuseumAccessionNumber("84.XC.1158.398"))
+        XCTAssertFalse(ArchivalVersoTextPreprocessor.isMuseumAccessionNumber("433"))
+        XCTAssertFalse(ArchivalVersoTextPreprocessor.isMuseumAccessionNumber("No. 433"))
+        XCTAssertFalse(ArchivalVersoTextPreprocessor.isMuseumAccessionNumber("27828"))
+        XCTAssertFalse(ArchivalVersoTextPreprocessor.isMuseumAccessionNumber("P189"))
+
+        // 図書館スタンプ判定
+        XCTAssertTrue(ArchivalVersoTextPreprocessor.isInstitutionalLibraryStamp("Glencoe Public Library"))
+        XCTAssertFalse(ArchivalVersoTextPreprocessor.isInstitutionalLibraryStamp("Keystone View Company"))
+
+        // decodeAndValidate ポストバリデーション：アクセッション番号・図書館スタンプを除去
+        let pollutedJSON = """
+        {"schemaVersion":1,"catalogNumber":"84.XC.979 1 0 2 8","seriesName":null,"titleOriginal":"The New Age in Copenhagen","titleJa":"コペンハーゲンの新時代","captionSummaryJa":"説明。","locationOriginal":"Glencoe Public Library","countryISO":"DK","dateRange":{"startYear":1928,"endYear":null,"circa":false,"basis":null},"publisher":{"name":"Glencoe Public Library","offices":[],"patentOrCopyright":null},"subjects":["Copenhagen"],"languageDetected":"en","ocrCorrections":[],"evidence":{"titleSpan":"The New Age in Copenhagen","dateSpan":null,"publisherSpan":"Glencoe Public Library","locationSpan":"Glencoe Public Library"}}
+        """
+        let cleaned = try ArchivalOCRMetadataDecoder.decodeAndValidate(rawOutput: pollutedJSON)
+        XCTAssertNil(cleaned.catalogNumber)
+        XCTAssertNil(cleaned.publisher)
+        XCTAssertNil(cleaned.locationOriginal)
+
+        // ルールベースパーサー：アクセッション番号を除外して本来の No. 433 を抽出
+        let anthonyInput = ArchivalOCRInput(
+            versoBody: """
+            ANTHONY'S INSTANTANEOUS VIEWS, No. 433. 84.XC.979 1 0 2 8
+            FOURTH OF JULY IN AND ABOUT NEW YORK.
+            The Highlanders marching in Tryon Row, July 4th, 1860.
+            Glencoe Public Library
+            """
+        )
+        let ruleParsed = RuleBasedArchivalOCRParser.parse(anthonyInput)
+        XCTAssertEqual(ruleParsed.catalogNumber, "433")
+        XCTAssertEqual(ruleParsed.dateRange?.startYear, 1860)
+        XCTAssertNotNil(ruleParsed.titleOriginal)
+        XCTAssertFalse(ruleParsed.titleOriginal?.contains("84.XC.979") ?? true)
+    }
+
+    func testKeystoneSixLanguageTitleBandWithCyrillicIsStrippedBeforePass2() {
+        let underwoodVerso = """
+        You are looking north from a point almost three hundred feet above the Tennessee River; it is a part of the great Moccasin Bend.
+        The battlefield of Chickamauga, where more than thirty-three thousand brave men died in '63, is only about seven miles distant at your right.
+        From Descriptive Bulletin No. 4, copyrighted, 1904, by Underwood & Underwood.
+
+        Confederate Signal Station, Lookout Mt., Chattanooga, Tenn.
+        Station à signales Confédérés, Mont Lookout, Chattanooga, Tenn.
+        Signalstation der Konföderierten, Lookout Mountain, Chattanooga, Tennessee.
+        Estación de señales Confederada, Monte Lookout, Chattanooga, Tenn.
+        Gemensam Signalstation, Lookout Mt., Chattanooga, Tenn.
+        Сигнальная станція конфедератной арміи; Чатануга, Тенн.
+        84.XC.1158.147
+        """
+
+        let filtered = ArchivalVersoTextPreprocessor.filterForTranslation(underwoodVerso)
+        XCTAssertTrue(filtered.primaryBody.contains("Tennessee River"))
+        XCTAssertTrue(filtered.primaryBody.contains("Chickamauga"))
+        XCTAssertFalse(filtered.primaryBody.contains("Сигнальная"))
+        XCTAssertFalse(filtered.primaryBody.contains("Station à signales"))
+        XCTAssertFalse(filtered.primaryBody.contains("84.XC.1158.147"))
+        XCTAssertNotNil(filtered.strippedMultilingualBand)
+        XCTAssertTrue(filtered.strippedMultilingualBand?.contains("Сигнальная") ?? false)
+        XCTAssertFalse(filtered.strippedInstitutionalNoise.isEmpty)
+        XCTAssertTrue(ArchivalTranslationQualityChecker.detectUnexpectedScripts(in: filtered.primaryBody).isEmpty)
+    }
+
+    func testPass2LongTextTwoChunkSplittingAndCombinedUnexpectedScriptCheck() async throws {
+        XCTAssertEqual(ArchivalOCRPromptBuilder.pass2MaxOutputTokens, 2048)
+
+        // 2,200 文字超の複数段落テキストが 2 チャンクに分割されること
+        let para1 = String(repeating: "This historical stereoview shows the ancient wooden bridge across the river in great detail. ", count: 16)
+        let para2 = String(repeating: "Crowds of travelers and merchants gathered along the embankment during the autumn festival of 1904. ", count: 16)
+        let longText = para1 + "\n\n" + para2
+        XCTAssertGreaterThan(longText.count, 2200)
+
+        let chunks = ArchivalVersoTextPreprocessor.splitForPass2IfNeeded(longText, maxCharsPerChunk: 2200)
+        XCTAssertEqual(chunks.count, 2)
+        XCTAssertTrue(chunks[0].contains("ancient wooden bridge"))
+        XCTAssertTrue(chunks[1].contains("autumn festival"))
+
+        // モックサーバーで 2 チャンク実行・結合・結合後 Unicode スクリプト検出を検証
+        actor RecordingMockLLMServer: StudioLLMServing {
+            var receivedPrompts: [String] = []
+            private let responses: [String]
+            private var index = 0
+
+            init(responses: [String]) {
+                self.responses = responses
+            }
+
+            func generate(_ request: StudioLLMGenerationRequest) async throws -> StudioLLMGenerationResponse {
+                receivedPrompts.append(request.userPrompt)
+                let out = index < responses.count ? responses[index] : "翻訳結果"
+                index += 1
+                return StudioLLMGenerationResponse(text: out, elapsedSeconds: 0.25)
+            }
+
+            func warmUp(modelPath: String, cacheDir: String, maxNumTokens: Int, timeoutSeconds: Double) async throws -> Double { 0.0 }
+            func cancelCurrentGeneration() async {}
+            func terminate() async {}
+            nonisolated func terminateImmediatelySync() {}
+        }
+
+        let mock = RecordingMockLLMServer(responses: [
+            "この歴史的なステレオ写真は川に架かる古い木橋を詳細に捉えています。",
+            "1904年の秋祭りでは多くの旅人と商人が堤防に集まりました（テスト混入: Сигнальная）。"
+        ])
+        let coordinator = StudioArchivalLLMCoordinator(server: mock)
+        let result = try await coordinator.translateText(longText)
+
+        let prompts = await mock.receivedPrompts
+        XCTAssertEqual(prompts.count, 2)
+        XCTAssertTrue(result.translatedJapanese.contains("古い木橋"))
+        XCTAssertTrue(result.translatedJapanese.contains("1904年の秋祭り"))
+        XCTAssertEqual(result.elapsedSeconds, 0.5, accuracy: 0.001)
+        XCTAssertEqual(result.unexpectedScripts.map(\.scriptName), ["Cyrillic"])
+    }
 }
