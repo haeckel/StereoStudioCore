@@ -250,6 +250,14 @@ public enum StudioLanguageModel: String, CaseIterable, Identifiable, Sendable, C
 /// 初回 Core AI コンパイル（約 2.5 分）完了の有効性判定マーカー
 public struct StudioLanguageModelWarmupMarker: Codable, Equatable, Sendable {
     public static let fileName = ".warmup_marker.json"
+    public static let visionGPUFileName = ".warmup_marker_vision_gpu.json"
+
+    /// MLDrift Vision GPU（Metal 3）＋ Vision Adapter（XNNPACK）の必須物理キャッシュファイルサフィックス
+    public static let requiredVisionGPUCacheSuffixes: [String] = [
+        "_mldrift_weight_cache.bin",
+        "_mldrift_program_cache.bin",
+        ".vision_adapter.xnnpack_cache"
+    ]
 
     public let modelSHA256: String
     public let osBuildVersion: String
@@ -361,5 +369,84 @@ public struct StudioLanguageModelWarmupMarker: Codable, Equatable, Sendable {
             let sub = (try? fileManager.contentsOfDirectory(atPath: dir.path)) ?? []
             return !sub.isEmpty
         }
+    }
+
+    // MARK: - Vision GPU (MLDrift / Metal 3) Separate Cache Marker
+
+    public static func visionGPUMarkerURL(in cacheDir: URL) -> URL {
+        cacheDir.appendingPathComponent(visionGPUFileName, isDirectory: false)
+    }
+
+    public func writeVisionGPUMarker(to cacheDir: URL, fileManager: FileManager = .default) throws {
+        try fileManager.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(self)
+        try data.write(to: Self.visionGPUMarkerURL(in: cacheDir), options: [.atomic])
+    }
+
+    public static func readVisionGPUMarker(
+        from cacheDir: URL,
+        fileManager: FileManager = .default
+    ) -> StudioLanguageModelWarmupMarker? {
+        let url = visionGPUMarkerURL(in: cacheDir)
+        guard fileManager.fileExists(atPath: url.path),
+              let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(StudioLanguageModelWarmupMarker.self, from: data)
+    }
+
+    /// MLDrift Vision GPU キャッシュ（weight / program）および Vision Adapter XNNPACK キャッシュの 3 ファイルが
+    /// いずれも非空の通常ファイルとして存在するか検証する。
+    public static func hasPhysicalVisionGPUCacheFiles(
+        in cacheDir: URL,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        guard let entries = try? fileManager.contentsOfDirectory(
+            at: cacheDir,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+
+        for suffix in requiredVisionGPUCacheSuffixes {
+            let matchedNonEmpty = entries.contains { url in
+                guard url.lastPathComponent.hasSuffix(suffix) else { return false }
+                guard let vals = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      vals.isRegularFile == true,
+                      let size = vals.fileSize,
+                      size > 0 else {
+                    return false
+                }
+                return true
+            }
+            if !matchedNonEmpty {
+                return false
+            }
+        }
+        return true
+    }
+
+    /// テキスト NPU キャッシュ（`.warmup_marker.json` + `litert_coreai_cache_*`）が有効、**かつ**
+    /// Vision GPU マーカー（`.warmup_marker_vision_gpu.json`）が環境一致し、**かつ**
+    /// MLDrift / Vision Adapter の 3 種キャッシュファイルがすべて非空で存在する場合のみ `true`。
+    public static func isVisionGPUWarmupCacheValid(
+        in cacheDir: URL,
+        expected: StudioLanguageModelWarmupMarker,
+        fileManager: FileManager = .default
+    ) -> Bool {
+        guard isWarmupCacheValid(in: cacheDir, expected: expected, fileManager: fileManager) else {
+            return false
+        }
+        guard let savedVision = readVisionGPUMarker(from: cacheDir, fileManager: fileManager),
+              savedVision.matchesEnvironment(expected) else {
+            return false
+        }
+        return hasPhysicalVisionGPUCacheFiles(in: cacheDir, fileManager: fileManager)
     }
 }

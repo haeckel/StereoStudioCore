@@ -57,6 +57,7 @@ public actor StudioLLMLifecycleController {
     private let monitorMemoryPressure: Bool
 
     public private(set) var state: StudioLLMLifecycleState = .unloaded
+    public private(set) var activeVisionMode: StudioLLMVisionMode = .textOnly
     public private(set) var idleUnloadSeconds: TimeInterval
     private var activeRequestCount: Int = 0
     private var isInBatchSession: Bool = false
@@ -120,12 +121,13 @@ public actor StudioLLMLifecycleController {
         isFirstCompile ? firstCompileTimeoutSeconds : warmStartTimeoutSeconds
     }
 
-    /// 必要ならモデルをウォームアップし、`active` 状態にして推論を実行する
+    /// 必要ならモデルをウォームアップ（別モード実行中なら必ず XPC を終了→再起動）し、`active` 状態にして推論を実行する
     public func run<T: Sendable>(
+        mode: StudioLLMVisionMode = .textOnly,
         _ operation: @Sendable (any StudioLLMServing) async throws -> T
     ) async throws -> T {
         cancelIdleTimer()
-        try await ensureWarmedUp()
+        try await ensureWarmedUp(mode: mode)
 
         activeRequestCount += 1
         updateState(.active)
@@ -165,26 +167,48 @@ public actor StudioLLMLifecycleController {
         }
     }
 
-    /// Pass 1 ハイブリッド構造化メタデータ抽出を実行する
+    /// Pass 1 ハイブリッド構造化メタデータ抽出を実行する（通常は低メモリな `textOnly` モード）
     public func extractArchivalMetadata(from input: ArchivalOCRInput) async throws -> StudioArchivalExtractionResult {
-        try await run { server in
+        try await run(mode: .textOnly) { server in
             let coordinator = StudioArchivalLLMCoordinator(server: server)
             return await coordinator.extractArchivalMetadata(from: input)
         }
     }
 
-    /// Pass 2 全文日本語訳を実行する
+    /// Pass 2 全文日本語訳を実行する（`textOnly` モード）
     public func translateText(_ rawText: String) async throws -> StudioTranslationResult {
-        try await run { server in
+        try await run(mode: .textOnly) { server in
             let coordinator = StudioArchivalLLMCoordinator(server: server)
             return try await coordinator.translateText(rawText)
         }
     }
 
-    /// エンジンを事前ウォームアップし、初回コンパイル成功時はマーカーを記録する
-    public func ensureWarmedUp() async throws {
-        if state == .idleWarm || state == .active {
+    /// オンデマンド VLM（`visionGPU` / 280 tokens 固定）で Diplomatic 原本翻刻を実行する
+    public func transcribeDiplomaticFromImage(imagePath: String) async throws -> StudioArchivalDiplomaticOCRResult {
+        try await run(mode: .visionGPU) { server in
+            let coordinator = StudioArchivalLLMCoordinator(server: server)
+            return try await coordinator.transcribeDiplomaticFromImage(imagePath: imagePath)
+        }
+    }
+
+    /// オンデマンド VLM（`visionGPU` / 280 tokens 固定）で無銘カードの視覚解説・IPTC タグ候補を生成する
+    public func describeUnmarkedCardFromImage(imagePath: String) async throws -> StudioArchivalVisualTagResult {
+        try await run(mode: .visionGPU) { server in
+            let coordinator = StudioArchivalLLMCoordinator(server: server)
+            return try await coordinator.describeUnmarkedCardFromImage(imagePath: imagePath)
+        }
+    }
+
+    /// エンジンを事前ウォームアップし、初回コンパイル成功時はモード別の有効性マーカーを記録する。
+    /// 既に別モード（`textOnly` ⇔ `visionGPU`）で常駐中の場合は GPU 領域残留（~681 MB）を防ぐため
+    /// 同一 XPC 再利用を禁止し、必ず `shutdown()` で旧プロセスを終了してから新プロセスで起動する。
+    public func ensureWarmedUp(mode: StudioLLMVisionMode = .textOnly) async throws {
+        if (state == .idleWarm || state == .active) && activeVisionMode == mode {
             return
+        }
+
+        if state != .unloaded && activeVisionMode != mode {
+            await shutdown()
         }
 
         guard let located = model.locateInstalledModel(
@@ -203,10 +227,19 @@ public actor StudioLLMLifecycleController {
         }
 
         let expectedMarker = StudioLanguageModelWarmupMarker.currentEnvironment(for: model)
-        let isWarmCached = StudioLanguageModelWarmupMarker.isWarmupCacheValid(
-            in: cacheDir,
-            expected: expectedMarker
-        )
+        let isWarmCached: Bool
+        switch mode {
+        case .textOnly:
+            isWarmCached = StudioLanguageModelWarmupMarker.isWarmupCacheValid(
+                in: cacheDir,
+                expected: expectedMarker
+            )
+        case .visionGPU:
+            isWarmCached = StudioLanguageModelWarmupMarker.isVisionGPUWarmupCacheValid(
+                in: cacheDir,
+                expected: expectedMarker
+            )
+        }
         let isFirstCompile = !isWarmCached
         let timeout = Self.timeoutSeconds(isFirstCompile: isFirstCompile)
 
@@ -216,15 +249,24 @@ public actor StudioLLMLifecycleController {
                 modelPath: located.url.path,
                 cacheDir: cacheDir.path,
                 maxNumTokens: model.maxNumTokens,
+                visionBackend: mode.visionBackendArgument,
+                maxVisionTokens: mode.fixedMaxVisionTokens,
                 timeoutSeconds: timeout
             )
-            // マーカー書き込み（実 litert_coreai_cache_* が生成済みであることを次回検証可能にする）
-            try? expectedMarker.write(to: cacheDir)
+            // マーカー書き込み（textOnly は NPU マーカー、visionGPU は NPU + MLDrift マーカーを分離更新）
+            if mode == .textOnly || !StudioLanguageModelWarmupMarker.isWarmupCacheValid(in: cacheDir, expected: expectedMarker) {
+                try? expectedMarker.write(to: cacheDir)
+            }
+            if mode == .visionGPU {
+                try? expectedMarker.writeVisionGPUMarker(to: cacheDir)
+            }
+            activeVisionMode = mode
             updateState(.idleWarm)
             if !isInBatchSession {
                 scheduleIdleUnload()
             }
         } catch {
+            activeVisionMode = .textOnly
             updateState(.unloaded)
             throw error
         }
@@ -241,7 +283,10 @@ public actor StudioLLMLifecycleController {
         guard state != .unloaded else { return false }
 
         let shouldEvict: Bool
-        if physicalMemoryBytes <= Self.sixteenGiBBytes {
+        if activeVisionMode == .visionGPU {
+            // Vision GPU モードは ~2.8 GB（phys_footprint ~1.49 GB + neural 1.34 GB）＋ GPU 占有のため高負荷前に必ず退避
+            shouldEvict = true
+        } else if physicalMemoryBytes <= Self.sixteenGiBBytes {
             // 16 GB 以下機では高メモリ推論前に無条件退避
             shouldEvict = true
         } else if releaseAfterGeneration {
@@ -265,6 +310,7 @@ public actor StudioLLMLifecycleController {
         await server.terminate()
         activeRequestCount = 0
         isInBatchSession = false
+        activeVisionMode = .textOnly
         updateState(.unloaded)
     }
 
@@ -278,6 +324,7 @@ public actor StudioLLMLifecycleController {
         cancelIdleTimer()
         activeRequestCount = 0
         isInBatchSession = false
+        activeVisionMode = .textOnly
         updateState(.unloaded)
     }
 

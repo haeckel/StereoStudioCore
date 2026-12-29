@@ -961,4 +961,313 @@ final class StudioLanguageModelAndLLMTests: XCTestCase {
         let decoded = try ArchivalOCRMetadataDecoder.decodeAndValidate(rawOutput: verboseJSON)
         XCTAssertLessThanOrEqual(decoded.ocrCorrections.count, 5)
     }
+
+    // MARK: - Step 2: MLDrift Vision GPU Marker, Mode-Switch Isolation, Diplomatic/Visual Parsers & FoundationModels 3-Tier Fallback
+
+    func testVisionGPUMarkerRequiresBothNPUAndAllThreeMLDriftFilesAndDetectsOSChange() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VisionGPUMarkerTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let model = StudioLanguageModel.gemma4E2BCoreAI32K
+        let expected = StudioLanguageModelWarmupMarker.currentEnvironment(
+            for: model,
+            osBuildVersion: "Version 27.2.1 (Build 26B131)",
+            chipModel: "Apple M4"
+        )
+
+        // 1. NPU キャッシュ（text_only）のみ存在
+        let coreAIDir = tmp.appendingPathComponent("litert_coreai_cache_abc123", isDirectory: true)
+        try FileManager.default.createDirectory(at: coreAIDir, withIntermediateDirectories: true)
+        try Data("mlirb".utf8).write(to: coreAIDir.appendingPathComponent("main.mlirb"))
+        try expected.write(to: tmp)
+
+        XCTAssertTrue(StudioLanguageModelWarmupMarker.isWarmupCacheValid(in: tmp, expected: expected))
+        XCTAssertFalse(StudioLanguageModelWarmupMarker.isVisionGPUWarmupCacheValid(in: tmp, expected: expected))
+
+        // 2. Vision GPU マーカーだけ書いても 3 種物理キャッシュ欠落なら false
+        try expected.writeVisionGPUMarker(to: tmp)
+        XCTAssertFalse(StudioLanguageModelWarmupMarker.isVisionGPUWarmupCacheValid(in: tmp, expected: expected))
+
+        // 3. 2 ファイルのみ＋1 ファイル欠落または 0 バイトなら false
+        let wURL = tmp.appendingPathComponent("model.vision_encoder_123_mldrift_weight_cache.bin")
+        let pURL = tmp.appendingPathComponent("model.vision_encoder_123_mldrift_program_cache.bin")
+        let aURL = tmp.appendingPathComponent("model_123.vision_adapter.xnnpack_cache")
+        try Data([0x01, 0x02]).write(to: wURL)
+        try Data([0x03, 0x04]).write(to: pURL)
+        try Data().write(to: aURL) // 0 バイトは無効
+        XCTAssertFalse(StudioLanguageModelWarmupMarker.isVisionGPUWarmupCacheValid(in: tmp, expected: expected))
+
+        // 4. 3 種すべて非空なら true（かつ text_only マーカーもそのまま有効）
+        try Data([0x05, 0x06]).write(to: aURL)
+        XCTAssertTrue(StudioLanguageModelWarmupMarker.isWarmupCacheValid(in: tmp, expected: expected))
+        XCTAssertTrue(StudioLanguageModelWarmupMarker.isVisionGPUWarmupCacheValid(in: tmp, expected: expected))
+
+        // 5. OS 更新（別 Build）では両方とも無効化され再生成フローへ戻る
+        let nextOS = StudioLanguageModelWarmupMarker.currentEnvironment(
+            for: model,
+            osBuildVersion: "Version 27.3.0 (Build 26C57)",
+            chipModel: "Apple M4"
+        )
+        XCTAssertFalse(StudioLanguageModelWarmupMarker.isWarmupCacheValid(in: tmp, expected: nextOS))
+        XCTAssertFalse(StudioLanguageModelWarmupMarker.isVisionGPUWarmupCacheValid(in: tmp, expected: nextOS))
+
+        // 6. NPU キャッシュフォルダが消えた場合、MLDrift が残っていても Vision GPU 総合有効性は false
+        try FileManager.default.removeItem(at: coreAIDir)
+        XCTAssertFalse(StudioLanguageModelWarmupMarker.isVisionGPUWarmupCacheValid(in: tmp, expected: expected))
+    }
+
+    func testLifecycleControllerModeSwitchForcesShutdownBeforeReWarmUpAndEvictsVisionGPU() async throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LifecycleVisionSwitchTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let model = StudioLanguageModel.gemma4E2BCoreAI32K
+        let modelURL = model.defaultModelFileURL(createParentIfMissing: true, overrideAppSupportBaseURL: tmp)
+        try Data("stub".utf8).write(to: modelURL)
+
+        actor ModeTrackingServer: StudioLLMServing {
+            var events: [String] = []
+            func warmUp(modelPath: String, cacheDir: String, maxNumTokens: Int, timeoutSeconds: Double) async throws -> Double {
+                events.append("warmUp:nil:nil")
+                return 0.01
+            }
+            func warmUp(
+                modelPath: String,
+                cacheDir: String,
+                maxNumTokens: Int,
+                visionBackend: String?,
+                maxVisionTokens: Int?,
+                timeoutSeconds: Double
+            ) async throws -> Double {
+                events.append("warmUp:\(visionBackend ?? "nil"):\(maxVisionTokens.map(String.init) ?? "nil")")
+                return 0.01
+            }
+            func generate(_ request: StudioLLMGenerationRequest) async throws -> StudioLLMGenerationResponse {
+                events.append("generate:img=\(request.imagePath != nil)")
+                if request.imagePath != nil {
+                    return StudioLLMGenerationResponse(
+                        text: "Antient Publick Ruins\n\n**Rubber Stamp Text:**\nARCHIVES 1894",
+                        elapsedSeconds: 0.05
+                    )
+                }
+                return StudioLLMGenerationResponse(
+                    text: "{\"schemaVersion\":1,\"titleOriginal\":\"Test Card\",\"titleJa\":\"テストカード\",\"captionSummaryJa\":\"解説。\",\"subjects\":[\"test\"],\"ocrCorrections\":[],\"evidence\":{}}",
+                    elapsedSeconds: 0.02
+                )
+            }
+            func cancelCurrentGeneration() async {}
+            func terminate() async { events.append("terminate") }
+            nonisolated func terminateImmediatelySync() {}
+        }
+
+        let server = ModeTrackingServer()
+        let controller = StudioLLMLifecycleController(
+            server: server,
+            model: model,
+            preferredAppFolder: "ViewStereo",
+            idleUnloadSeconds: 300,
+            monitorMemoryPressure: false,
+            overrideAppSupportBaseURL: tmp
+        )
+
+        // 1. textOnly 起動 → 連続 textOnly は再利用（terminate なし）
+        _ = try await controller.extractArchivalMetadata(from: ArchivalOCRInput(frontCaption: "Test Card"))
+        _ = try await controller.extractArchivalMetadata(from: ArchivalOCRInput(frontCaption: "Test Card 2"))
+
+        // 2. visionGPU へ切替 → 必ず terminate → warmUp:gpu:280 の順で再起動
+        let dip = try await controller.transcribeDiplomaticFromImage(imagePath: "/tmp/card_back.jpg")
+        XCTAssertEqual(dip.diplomaticText, "Antient Publick Ruins")
+        XCTAssertEqual(dip.stampText, "ARCHIVES 1894")
+        let modeAfterVision = await controller.activeVisionMode
+        XCTAssertEqual(modeAfterVision, .visionGPU)
+
+        // 3. Vision GPU 常駐時は 24GB 以上機＋連続併用モード（600 MB 推定）でも高負荷前に必ず退避する
+        let evicted = await controller.evictForHeavyWorkload(
+            estimatedBytes: 600 * 1024 * 1024,
+            releaseAfterGeneration: false,
+            physicalMemoryBytes: 32 * 1024 * 1024 * 1024
+        )
+        XCTAssertTrue(evicted)
+
+        // 4. 再度 textOnly 起動
+        _ = try await controller.extractArchivalMetadata(from: ArchivalOCRInput(frontCaption: "Test Card 3"))
+
+        let events = await server.events
+        XCTAssertEqual(events, [
+            "warmUp:nil:nil",
+            "generate:img=false",
+            "generate:img=false",
+            "terminate",
+            "warmUp:gpu:280",
+            "generate:img=true",
+            "terminate",
+            "warmUp:nil:nil",
+            "generate:img=false"
+        ])
+    }
+
+    func testDiplomaticAndVisualTagParsersPreserveArchaicSpellingAndParseUnmarkedJSON() throws {
+        // Diplomatic 翻刻パーサー：旧綴り 6 語を 1 文字も改変せずスタンプを分離
+        let rawDiplomatic = """
+        No. 482. — THE ANTIENT RUINS OF PALMYRA.
+        Published for the Publick Exhibition — shew, chuse, shewn, connexion.
+
+        **Rubber Stamp Text:**
+        PUBLICK ARCHIVE COLLECTION NO. 1894-B
+        """
+        let dip = StudioArchivalVisionPrompts.parseDiplomaticResponse(rawDiplomatic, elapsedSeconds: 0.98)
+        XCTAssertTrue(dip.diplomaticText.contains("ANTIENT"))
+        XCTAssertTrue(dip.diplomaticText.contains("Publick"))
+        XCTAssertTrue(dip.diplomaticText.contains("shew, chuse, shewn, connexion"))
+        XCTAssertEqual(dip.stampText, "PUBLICK ARCHIVE COLLECTION NO. 1894-B")
+
+        let noStamp = StudioArchivalVisionPrompts.parseDiplomaticResponse(
+            "Antient inscription.\n\n**Rubber Stamps:**\nNone identified."
+        )
+        XCTAssertEqual(noStamp.diplomaticText, "Antient inscription.")
+        XCTAssertNil(noStamp.stampText)
+
+        // 無銘カード視覚解析 JSON パーサー（コードフェンス＋重複タグ排除＋uncertain 既定値）
+        let rawVisual = """
+        ```json
+        {
+          "subject_description_en": "A sepia stereograph showing a crowd before a classical columned facade.",
+          "subject_description_ja": "古典列柱建築の前の群衆を写したセピア調のステレオ写真。",
+          "iptc_keywords": ["stereograph", "crowd", "Crowd", "architecture"],
+          "estimated_era": "Late 19th century (1880s-1900s), uncertainty: Moderate",
+          "estimated_region": "",
+          "confidence_notes": "No legible signage."
+        }
+        ```
+        """
+        let parsed = try StudioArchivalVisionPrompts.parseVisualTagResponse(rawVisual, elapsedSeconds: 1.5)
+        XCTAssertTrue(parsed.subjectDescriptionEn.contains("classical columned facade"))
+        XCTAssertTrue(parsed.subjectDescriptionJa.contains("古典列柱建築"))
+        XCTAssertEqual(parsed.iptcKeywords, ["stereograph", "crowd", "architecture"])
+        XCTAssertEqual(parsed.estimatedRegion, "uncertain")
+        XCTAssertEqual(parsed.confidenceNotes, "No legible signage.")
+
+        // 末尾切れ不完全 JSON は明示エラー
+        XCTAssertThrowsError(try StudioArchivalVisionPrompts.parseVisualTagResponse("```json\n{\"subject_description_en\": \"cut off"))
+    }
+
+    func testFoundationModelsServerHandlesAvailableModelNotReadyContextOverflowAndGuardrailBranches() async {
+        final class MockFMBackend: FoundationModelsBackendProviding, @unchecked Sendable {
+            private let lock = NSLock()
+            var status: FoundationModelsBackendAvailability
+            var limit: Int
+            var estimatedTokens: Int
+            var outcome: Result<String, Error>
+            private(set) var respondCalls: Int = 0
+
+            init(
+                status: FoundationModelsBackendAvailability,
+                limit: Int = 4096,
+                estimatedTokens: Int = 512,
+                outcome: Result<String, Error>
+            ) {
+                self.status = status
+                self.limit = limit
+                self.estimatedTokens = estimatedTokens
+                self.outcome = outcome
+            }
+
+            func availability() -> FoundationModelsBackendAvailability { status }
+            func contextSize() -> Int { limit }
+            func estimateInputTokens(systemPrompt: String, userPrompt: String) async throws -> Int { estimatedTokens }
+            func respond(systemPrompt: String, userPrompt: String, maxOutputTokens: Int) async throws -> String {
+                lock.withLock { respondCalls += 1 }
+                return try outcome.get()
+            }
+        }
+
+        let input = ArchivalOCRInput(
+            frontMarginLeft: "Underwood & Underwood",
+            frontCaption: "Confederate Signal Station, Lookout Mt., Chattanooga, Tenn.",
+            versoBody: "When the Chattanooga campaign began (August 1863) the forces occupied Lookout Mountain."
+        )
+        let validJSON = """
+        {"schemaVersion":1,"catalogNumber":"5745","seriesName":null,"titleOriginal":"Confederate Signal Station, Lookout Mt., Chattanooga, Tenn.","titleJa":"ルックアウト山の南軍信号所","captionSummaryJa":"南北戦争チャタヌーガ戦役の解説。","locationOriginal":"Chattanooga, Tenn.","countryISO":"US","dateRange":{"startYear":1863,"endYear":1863,"circa":false,"basis":"text"},"publisher":{"name":"Underwood & Underwood","offices":[],"patentOrCopyright":null},"subjects":["Civil War"],"languageDetected":"en","ocrCorrections":[],"evidence":{}}
+        """
+
+        // 1. .available → 正常構造化抽出（.foundationModelsPrimary）
+        let okBackend = MockFMBackend(status: .available, outcome: .success(validJSON))
+        let okServer = FoundationModelsLLMServer(backend: okBackend)
+        let okCoord = StudioArchivalLLMCoordinator(server: okServer, primaryStrategyOverride: .foundationModelsPrimary)
+        let okRes = await okCoord.extractArchivalMetadata(from: input)
+        XCTAssertEqual(okRes.strategy, .foundationModelsPrimary)
+        XCTAssertEqual(okRes.metadata.titleJa, "ルックアウト山の南軍信号所")
+        XCTAssertNil(okRes.warningMessage)
+        XCTAssertEqual(okBackend.respondCalls, 1)
+
+        // 2. .modelNotReady → respond を呼ばず即座に RuleBasedArchivalOCRParser へ（警告なし）
+        let notReadyBackend = MockFMBackend(status: .modelNotReady, outcome: .success(validJSON))
+        let notReadyServer = FoundationModelsLLMServer(backend: notReadyBackend)
+        XCTAssertFalse(notReadyServer.isAvailable)
+        let notReadyCoord = StudioArchivalLLMCoordinator(server: notReadyServer, primaryStrategyOverride: .foundationModelsPrimary)
+        let notReadyRes = await notReadyCoord.extractArchivalMetadata(from: input)
+        XCTAssertEqual(notReadyRes.strategy, .ruleBasedFallback)
+        XCTAssertNil(notReadyRes.warningMessage)
+        XCTAssertEqual(notReadyBackend.respondCalls, 0)
+
+        // 3. .guardrailViolation → リトライせず 1 回で即座に RuleBasedArchivalOCRParser へ
+        let guardBackend = MockFMBackend(
+            status: .available,
+            outcome: .failure(StudioLLMError.guardrailBlocked("guardrailViolation"))
+        )
+        let guardCoord = StudioArchivalLLMCoordinator(
+            server: FoundationModelsLLMServer(backend: guardBackend),
+            primaryStrategyOverride: .foundationModelsPrimary
+        )
+        let guardRes = await guardCoord.extractArchivalMetadata(from: input)
+        XCTAssertEqual(guardRes.strategy, .ruleBasedFallback)
+        XCTAssertNil(guardRes.warningMessage)
+        XCTAssertEqual(guardBackend.respondCalls, 1)
+
+        // 4. .refusal → 同上（即座にルールベースへ退避）
+        let refusalBackend = MockFMBackend(
+            status: .available,
+            outcome: .failure(StudioLLMError.guardrailBlocked("refusal"))
+        )
+        let refusalCoord = StudioArchivalLLMCoordinator(
+            server: FoundationModelsLLMServer(backend: refusalBackend),
+            primaryStrategyOverride: .foundationModelsPrimary
+        )
+        let refusalRes = await refusalCoord.extractArchivalMetadata(from: input)
+        XCTAssertEqual(refusalRes.strategy, .ruleBasedFallback)
+        XCTAssertEqual(refusalBackend.respondCalls, 1)
+
+        // 5. 事前 tokenCount(for:) > contextSize 超過 → respond を 0 回で即座にルールベースへ退避
+        let preOverflowBackend = MockFMBackend(
+            status: .available,
+            limit: 4096,
+            estimatedTokens: 4050,
+            outcome: .success(validJSON)
+        )
+        let preOverflowCoord = StudioArchivalLLMCoordinator(
+            server: FoundationModelsLLMServer(backend: preOverflowBackend),
+            primaryStrategyOverride: .foundationModelsPrimary
+        )
+        let preOverflowRes = await preOverflowCoord.extractArchivalMetadata(from: input)
+        XCTAssertEqual(preOverflowRes.strategy, .ruleBasedFallback)
+        XCTAssertEqual(preOverflowBackend.respondCalls, 0)
+
+        // 6. 実行時 .contextSizeExceeded → リトライせず即座にルールベースへ退避
+        let runOverflowBackend = MockFMBackend(
+            status: .available,
+            limit: 4096,
+            estimatedTokens: 1000,
+            outcome: .failure(StudioLLMError.contextSizeExceeded(estimatedTokens: 4096, contextSize: 4096))
+        )
+        let runOverflowCoord = StudioArchivalLLMCoordinator(
+            server: FoundationModelsLLMServer(backend: runOverflowBackend),
+            primaryStrategyOverride: .foundationModelsPrimary
+        )
+        let runOverflowRes = await runOverflowCoord.extractArchivalMetadata(from: input)
+        XCTAssertEqual(runOverflowRes.strategy, .ruleBasedFallback)
+        XCTAssertEqual(runOverflowBackend.respondCalls, 1)
+    }
 }
