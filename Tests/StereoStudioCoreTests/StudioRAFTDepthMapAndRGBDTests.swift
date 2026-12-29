@@ -193,6 +193,92 @@ final class StudioRAFTDepthMapAndRGBDTests: XCTestCase {
         XCTAssertEqual(resolvedSplit.disparityValues[50 * w + 32], 0.85, accuracy: 1e-4)
     }
 
+    func testStudioHandoffResolveAndPrepareTemporaryRGBD16BitPrecisionForDepthPanorSplat() throws {
+        // ViewStereo 送信 (.disparityNearHigh, 16-bit 5段階＋グラデーション) を
+        // DepthStereo (.depthNearLow) / PanorStereo (.depthNearLow) / SplatStereo (.disparityNearHigh) が
+        // resolveHandoffOpenURLIfApplicable → prepareTemporaryRGBDImportIfApplicable → extractNormalizedDisparity
+        // 経由で受け取った際の全ピクセル 16-bit 精度（最大誤差 < 1e-4）と極性整合をエンドツーエンド検証する
+        let w = 128, h = 64
+        let colorCG = makeTestColorCGImage(width: w, height: h)
+        let checkpoints: [Float] = [0.0, 0.25, 0.50, 0.75, 1.0]
+        var srcNearHigh = [Float](repeating: 0, count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                if y < h / 2 {
+                    let band = min(checkpoints.count - 1, (x * checkpoints.count) / w)
+                    srcNearHigh[y * w + x] = checkpoints[band]
+                } else {
+                    srcNearHigh[y * w + x] = Float(x) / Float(w - 1)
+                }
+            }
+        }
+
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("HandoffE2E16_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let written = try StudioHandoffManager.writePackage(
+            sourceApp: "ViewStereo",
+            sourceTitle: "ArchivalPlate",
+            colorImage: colorCG,
+            depthValues: srcNearHigh,
+            depthConvention: .disparityNearHigh,
+            zeroDisparityPlane: 0.45,
+            includeRGBDSideBySide: true,
+            metadata: ["mode": "StereoPair", "depthSource": "RAFT"],
+            stagingRootURL: tmpRoot
+        )
+
+        let cases: [(target: StudioAppTarget, expectInverted: Bool)] = [
+            (.depthstereo, true),
+            (.panorstereo, true),
+            (.splatstereo, false)
+        ]
+
+        for c in cases {
+            let handoffURL = try XCTUnwrap(StudioHandoffManager.handoffURL(for: c.target, id: written.id))
+            let resolvedURL = try XCTUnwrap(
+                StudioHandoffManager.resolveHandoffOpenURLIfApplicable(
+                    handoffURL,
+                    for: c.target,
+                    stagingRootURL: tmpRoot
+                ),
+                "resolveHandoffOpenURLIfApplicable failed for \(c.target.rawValue)"
+            )
+            let prepared = try XCTUnwrap(
+                RGBDImageCodec.prepareTemporaryRGBDImportIfApplicable(url: resolvedURL),
+                "prepareTemporaryRGBDImportIfApplicable failed for \(c.target.rawValue)"
+            )
+            defer {
+                try? FileManager.default.removeItem(at: prepared.colorFileURL.deletingLastPathComponent())
+            }
+
+            // 分離カラー PNG の寸法整合確認（SplatStereo / DepthStereo / PanorStereo 共通）
+            let colorSrc = try XCTUnwrap(CGImageSourceCreateWithURL(prepared.colorFileURL as CFURL, nil))
+            let splitColor = try XCTUnwrap(CGImageSourceCreateImageAtIndex(colorSrc, 0, nil))
+            XCTAssertEqual(splitColor.width, w)
+            XCTAssertEqual(splitColor.height, h)
+
+            // 16-bit グレースケール PNG を ColorSync バイパス読み戻しして全ピクセル誤差 < 1e-4 を検証
+            let depthSrc = try XCTUnwrap(CGImageSourceCreateWithData(prepared.depth16BitPNG as CFData, nil))
+            let depthCG = try XCTUnwrap(CGImageSourceCreateImageAtIndex(depthSrc, 0, nil))
+            let decoded = try XCTUnwrap(RGBDImageCodec.extractNormalizedDisparity(from: depthCG))
+            XCTAssertEqual(decoded.count, w * h)
+
+            var maxErr: Float = 0.0
+            for i in 0..<(w * h) {
+                let expected = c.expectInverted ? (1.0 - srcNearHigh[i]) : srcNearHigh[i]
+                maxErr = max(maxErr, abs(decoded[i] - expected))
+            }
+            XCTAssertLessThan(
+                maxErr,
+                1e-4,
+                "E2E 16-bit Handoff maxAbsError for \(c.target.rawValue) must be < 1e-4 (got \(maxErr))"
+            )
+        }
+    }
+
     // MARK: - 3. StudioRAFTDepthMapGenerator (Occlusion Background Fill + Edge Snap + Card Mask + Zero Plane)
 
     func testRAFTDepthMapGeneratorOcclusionBackgroundPriorityCardMaskAndZeroPlane() {
