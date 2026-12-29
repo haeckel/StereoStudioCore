@@ -790,7 +790,9 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
         depthContrast: Double = 0.0,
         focusRatio: Double = 0.75,
         useLaMaCleanPlate: Bool = true,
-        autoCropBorders: Bool = true
+        autoCropBorders: Bool = true,
+        highResCleanPlate: Bool = false,
+        softEdgeUnmixing: Bool = true
     ) -> (leftRGB: [UInt8], rightRGB: [UInt8]) {
         let count = width * height
         guard baseRGB.count >= count * 3, depthW > 0, depthH > 0 else {
@@ -810,7 +812,9 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
                depthContrast: depthContrast,
                focusRatio: focusRatio,
                useLaMaCleanPlate: useLaMaCleanPlate,
-               autoCropBorders: autoCropBorders
+               autoCropBorders: autoCropBorders,
+               highResCleanPlate: highResCleanPlate,
+               softEdgeUnmixing: softEdgeUnmixing
            ) {
             return gpuResult
         }
@@ -832,7 +836,8 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
             halfBaseline: halfBaseline,
             depthGamma: depthGamma,
             depthContrast: depthContrast,
-            useLaMa: useLaMaCleanPlate
+            useLaMa: useLaMaCleanPlate,
+            highResTileMode: highResCleanPlate
         )
 
         // 1. フル解像度深度マップ（RGB ガイド付き 3x3 Joint Bilateral Upsampling + ガンマ・コントラスト）
@@ -1000,12 +1005,161 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
                     let clX = min(Float(width - 1), max(0.0, srcX))
                     let ix0 = Int(clX)
                     let ix1 = min(width - 1, ix0 + 1)
-                    let fx = clX - Float(ix0)
+                    var fx = clX - Float(ix0)
+                    if softEdgeUnmixing {
+                        let dS0 = refinedDepth[rowOff + ix0]
+                        let dS1 = refinedDepth[rowOff + ix1]
+                        let diff0 = abs(dS0 - dOut)
+                        let diff1 = abs(dS1 - dOut)
+                        if diff0 > tauJump && diff1 <= tauJump {
+                            fx = 1.0
+                        } else if diff1 > tauJump && diff0 <= tauJump {
+                            fx = 0.0
+                        }
+                    }
                     let s0 = (rowOff + ix0) * 3
                     let s1 = (rowOff + ix1) * 3
                     let fgR = Float(baseRGB[s0]) * (1 - fx) + Float(baseRGB[s1]) * fx
                     let fgG = Float(baseRGB[s0 + 1]) * (1 - fx) + Float(baseRGB[s1 + 1]) * fx
                     let fgB = Float(baseRGB[s0 + 2]) * (1 - fx) + Float(baseRGB[s1 + 2]) * fx
+
+                    // 前景シルエット最外周（1〜2px）の Premultiplied Alpha ＋ Color Unmixing（Metal GPU パリティ）
+                    if softEdgeUnmixing {
+                        let srcU = min(1.0, max(0.0, (srcX + 0.5) / Float(width)))
+                        let sBgxF = srcU * Float(bgW) - 0.5
+                        let sBgx0 = max(0, min(bgW - 1, Int(floor(sBgxF))))
+                        let sBgx1 = min(bgW - 1, sBgx0 + 1)
+                        let sFxBg = max(0, min(1, sBgxF - Float(sBgx0)))
+
+                        let dOrigBg00 = cleanPlate.depth[bgy0 * bgW + sBgx0]
+                        let dOrigBg10 = cleanPlate.depth[bgy0 * bgW + sBgx1]
+                        let dOrigBg01 = cleanPlate.depth[bgy1 * bgW + sBgx0]
+                        let dOrigBg11 = cleanPlate.depth[bgy1 * bgW + sBgx1]
+                        let dOrigBg = (dOrigBg00 * (1 - sFxBg) + dOrigBg10 * sFxBg) * (1 - fyBg)
+                                    + (dOrigBg01 * (1 - sFxBg) + dOrigBg11 * sFxBg) * fyBg
+
+                        if dOut > dOrigBg + 0.055 {
+                            var leftEdgeDist = 3
+                            var rightEdgeDist = 3
+                            for k in 1...2 {
+                                let nxL = px - k
+                                if nxL >= 0 {
+                                    let dL = warpedDepth[nxL]
+                                    if dL < 0 || (dOut - dL) > tauJump {
+                                        leftEdgeDist = min(leftEdgeDist, k)
+                                    }
+                                }
+                                let nxR = px + k
+                                if nxR < width {
+                                    let dR = warpedDepth[nxR]
+                                    if dR < 0 || (dOut - dR) > tauJump {
+                                        rightEdgeDist = min(rightEdgeDist, k)
+                                    }
+                                }
+                            }
+
+                            let minEdgeDist = min(leftEdgeDist, rightEdgeDist)
+                            if minEdgeDist <= 2 {
+                                let si00 = (bgy0 * bgW + sBgx0) * 3
+                                let si10 = (bgy0 * bgW + sBgx1) * 3
+                                let si01 = (bgy1 * bgW + sBgx0) * 3
+                                let si11 = (bgy1 * bgW + sBgx1) * 3
+                                let sw00 = (1 - sFxBg) * (1 - fyBg)
+                                let sw10 = sFxBg * (1 - fyBg)
+                                let sw01 = (1 - sFxBg) * fyBg
+                                let sw11 = sFxBg * fyBg
+                                let origBgR = Float(cleanPlate.rgb[si00]) * sw00 + Float(cleanPlate.rgb[si10]) * sw10 + Float(cleanPlate.rgb[si01]) * sw01 + Float(cleanPlate.rgb[si11]) * sw11
+                                let origBgG = Float(cleanPlate.rgb[si00 + 1]) * sw00 + Float(cleanPlate.rgb[si10 + 1]) * sw10 + Float(cleanPlate.rgb[si01 + 1]) * sw01 + Float(cleanPlate.rgb[si11 + 1]) * sw11
+                                let origBgB = Float(cleanPlate.rgb[si00 + 2]) * sw00 + Float(cleanPlate.rgb[si10 + 2]) * sw10 + Float(cleanPlate.rgb[si01 + 2]) * sw01 + Float(cleanPlate.rgb[si11 + 2]) * sw11
+
+                                let srcXi = max(0, min(width - 1, Int(srcX.rounded())))
+                                var inwardDir = 0
+                                if leftEdgeDist < rightEdgeDist {
+                                    inwardDir = 1
+                                } else if rightEdgeDist < leftEdgeDist {
+                                    inwardDir = -1
+                                } else {
+                                    let dSL: Float = srcXi > 0 ? refinedDepth[rowOff + srcXi - 1] : -1.0
+                                    let dSR: Float = srcXi + 1 < width ? refinedDepth[rowOff + srcXi + 1] : -1.0
+                                    if dSL > dSR + 0.005 {
+                                        inwardDir = -1
+                                    } else if dSR > dSL + 0.005 {
+                                        inwardDir = 1
+                                    }
+                                }
+
+                                var hasRefFG = false
+                                var refR = fgR
+                                var refG = fgG
+                                var refB = fgB
+                                var bestScore: Float = -1.0
+                                if inwardDir != 0 {
+                                    for step in 1...3 {
+                                        let sx = srcXi + inwardDir * step
+                                        if sx < 0 || sx >= width { break }
+                                        let dCand = refinedDepth[rowOff + sx]
+                                        if dCand >= dOut - 0.02 && dCand > dOrigBg + 0.055 {
+                                            let cIdx = (rowOff + sx) * 3
+                                            let cR = Float(baseRGB[cIdx])
+                                            let cG = Float(baseRGB[cIdx + 1])
+                                            let cB = Float(baseRGB[cIdx + 2])
+                                            let dr = cR - origBgR
+                                            let dg = cG - origBgG
+                                            let db = cB - origBgB
+                                            let distBg2 = dr * dr + dg * dg + db * db
+                                            let stepWeight: Float = (step == 1) ? 0.85 : 1.0
+                                            let score = distBg2 * stepWeight
+                                            if score > bestScore {
+                                                bestScore = score
+                                                refR = cR; refG = cG; refB = cB
+                                                hasRefFG = true
+                                            }
+                                        } else {
+                                            break
+                                        }
+                                    }
+                                }
+
+                                if hasRefFG {
+                                    let vR = refR - origBgR
+                                    let vG = refG - origBgG
+                                    let vB = refB - origBgB
+                                    let vLen2 = vR * vR + vG * vG + vB * vB
+                                    if vLen2 >= 576.0 {
+                                        let dObsR = fgR - origBgR
+                                        let dObsG = fgG - origBgG
+                                        let dObsB = fgB - origBgB
+                                        let alphaRaw = min(1.0, max(0.0, (dObsR * vR + dObsG * vG + dObsB * vB) / vLen2))
+                                        if alphaRaw < 0.96 {
+                                            let pR = dObsR - alphaRaw * vR
+                                            let pG = dObsG - alphaRaw * vG
+                                            let pB = dObsB - alphaRaw * vB
+                                            let relErr = sqrtf((pR * pR + pG * pG + pB * pB) / vLen2)
+                                            if relErr < 0.38 {
+                                                let tErr = min(1.0, max(0.0, (relErr - 0.15) / (0.38 - 0.15)))
+                                                var conf = 1.0 - (tErr * tErr * (3.0 - 2.0 * tErr))
+                                                if minEdgeDist == 2 {
+                                                    conf *= 0.75
+                                                }
+                                                let alpha = 1.0 * (1.0 - conf) + max(0.05, alphaRaw) * conf
+                                                let maxPremul = alpha * 255.0
+                                                let premulR = min(maxPremul, max(0.0, fgR - (1.0 - alpha) * origBgR))
+                                                let premulG = min(maxPremul, max(0.0, fgG - (1.0 - alpha) * origBgG))
+                                                let premulB = min(maxPremul, max(0.0, fgB - (1.0 - alpha) * origBgB))
+                                                let compR = premulR + (1.0 - alpha) * cleanR
+                                                let compG = premulG + (1.0 - alpha) * cleanG
+                                                let compB = premulB + (1.0 - alpha) * cleanB
+                                                outRGB[dst] = UInt8(clamping: Int(compR.rounded()))
+                                                outRGB[dst + 1] = UInt8(clamping: Int(compG.rounded()))
+                                                outRGB[dst + 2] = UInt8(clamping: Int(compB.rounded()))
+                                                continue
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
 
                     var blendToClean: Float = 0.0
                     if dOut <= dBg + 0.055 {

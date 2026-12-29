@@ -30,6 +30,7 @@ public final class StudioMetalDIBR: @unchecked Sendable {
         var fringeRadius: Int32
         var cropX: Float
         var cropY: Float
+        var softEdgeUnmixing: Int32
     }
 
     private let device: MTLDevice?
@@ -103,7 +104,8 @@ public final class StudioMetalDIBR: @unchecked Sendable {
         halfBaseline: Float,
         depthGamma: Double,
         depthContrast: Double,
-        useLaMa: Bool = true
+        useLaMa: Bool = true,
+        highResTileMode: Bool = false
     ) -> (rgb: [UInt8], depth: [Float], width: Int, height: Int) {
         let res = StudioCleanPlateGenerator.generate(
             baseRGB: baseRGB,
@@ -116,7 +118,7 @@ public final class StudioMetalDIBR: @unchecked Sendable {
                 useLaMa: useLaMa,
                 depthConvention: .nearIsOne,
                 isEquirectangular: false,
-                highResTileMode: false,
+                highResTileMode: highResTileMode,
                 preferredAppFolder: "ViewStereo",
                 halfBaselinePx: halfBaseline,
                 depthGamma: depthGamma,
@@ -140,7 +142,9 @@ public final class StudioMetalDIBR: @unchecked Sendable {
         depthContrast: Double,
         focusRatio: Double,
         useLaMaCleanPlate: Bool = true,
-        autoCropBorders: Bool = true
+        autoCropBorders: Bool = true,
+        highResCleanPlate: Bool = false,
+        softEdgeUnmixing: Bool = true
     ) -> (leftRGB: [UInt8], rightRGB: [UInt8])? {
         guard let device,
               let commandQueue,
@@ -186,7 +190,8 @@ public final class StudioMetalDIBR: @unchecked Sendable {
             halfBaseline: halfBaseline,
             depthGamma: depthGamma,
             depthContrast: depthContrast,
-            useLaMa: useLaMaCleanPlate
+            useLaMa: useLaMaCleanPlate,
+            highResTileMode: highResCleanPlate
         )
 
         var uniformsL = DIBRUniforms(
@@ -204,7 +209,8 @@ public final class StudioMetalDIBR: @unchecked Sendable {
             tauJump: tauJump,
             fringeRadius: fringeRadius,
             cropX: shouldCrop ? cropX : 0.0,
-            cropY: shouldCrop ? cropY : 0.0
+            cropY: shouldCrop ? cropY : 0.0,
+            softEdgeUnmixing: softEdgeUnmixing ? 1 : 0
         )
         var uniformsR = uniformsL
         uniformsR.eyeSign = -1.0
@@ -279,7 +285,7 @@ public final class StudioMetalDIBR: @unchecked Sendable {
         dispatch2D(enc1, pipeline: forwardSplatPipeline)
         enc1.endEncoding()
 
-        // Pass 2: クリーンプレート背景ワープ ＋ 4K 有効画素の精密合成
+        // Pass 2: クリーンプレート背景ワープ ＋ 4K 有効画素の精密合成（Premultiplied Alpha ＋ Color Unmixing）
         guard let enc2 = commandBuffer.makeComputeCommandEncoder() else { return nil }
         enc2.setComputePipelineState(compositePipeline)
         enc2.setBuffer(inRGBBuf, offset: 0, index: 0)
@@ -288,6 +294,7 @@ public final class StudioMetalDIBR: @unchecked Sendable {
         enc2.setBuffer(bgDepthBuf, offset: 0, index: 3)
         enc2.setBuffer(compDstL, offset: 0, index: 4)
         enc2.setBytes(&uniformsL, length: MemoryLayout<DIBRUniforms>.size, index: 5)
+        enc2.setBuffer(refinedDepthBuf, offset: 0, index: 6)
         dispatch2D(enc2, pipeline: compositePipeline)
 
         enc2.setBuffer(inRGBBuf, offset: 0, index: 0)
@@ -296,6 +303,7 @@ public final class StudioMetalDIBR: @unchecked Sendable {
         enc2.setBuffer(bgDepthBuf, offset: 0, index: 3)
         enc2.setBuffer(compDstR, offset: 0, index: 4)
         enc2.setBytes(&uniformsR, length: MemoryLayout<DIBRUniforms>.size, index: 5)
+        enc2.setBuffer(refinedDepthBuf, offset: 0, index: 6)
         dispatch2D(enc2, pipeline: compositePipeline)
         enc2.endEncoding()
 
@@ -353,6 +361,7 @@ public final class StudioMetalDIBR: @unchecked Sendable {
         int fringeRadius;
         float cropX;
         float cropY;
+        int softEdgeUnmixing;
     };
 
     constant float DEPTH_SCALE = 16777214.0f;
@@ -378,6 +387,37 @@ public final class StudioMetalDIBR: @unchecked Sendable {
         int idx0 = (y * width + ix0) * 3;
         int idx1 = (y * width + ix1) * 3;
 
+        float3 c0 = float3(float(baseRGB[idx0]), float(baseRGB[idx0 + 1]), float(baseRGB[idx0 + 2]));
+        float3 c1 = float3(float(baseRGB[idx1]), float(baseRGB[idx1 + 1]), float(baseRGB[idx1 + 2]));
+        return mix(c0, c1, fx);
+    }
+
+    // 深度不連続エッジでの異深度画素（奥の背景色）の誤混入を防ぐ Depth-Aware 線形サンプリング
+    inline float3 sampleRGBDepthAware(
+        device const uchar* baseRGB,
+        device const float* refinedDepth,
+        int width,
+        int y,
+        float srcX,
+        float dOut,
+        float tauJump
+    ) {
+        float clX = clamp(srcX, 0.0f, float(width - 1));
+        int ix0 = int(clX);
+        int ix1 = min(width - 1, ix0 + 1);
+        float fx = clX - float(ix0);
+        int row = y * width;
+        float d0 = refinedDepth[row + ix0];
+        float d1 = refinedDepth[row + ix1];
+        float diff0 = abs(d0 - dOut);
+        float diff1 = abs(d1 - dOut);
+        if (diff0 > tauJump && diff1 <= tauJump) {
+            fx = 1.0f;
+        } else if (diff1 > tauJump && diff0 <= tauJump) {
+            fx = 0.0f;
+        }
+        int idx0 = (row + ix0) * 3;
+        int idx1 = (row + ix1) * 3;
         float3 c0 = float3(float(baseRGB[idx0]), float(baseRGB[idx0 + 1]), float(baseRGB[idx0 + 2]));
         float3 c1 = float3(float(baseRGB[idx1]), float(baseRGB[idx1 + 1]), float(baseRGB[idx1 + 2]));
         return mix(c0, c1, fx);
@@ -537,7 +577,7 @@ public final class StudioMetalDIBR: @unchecked Sendable {
         }
     }
 
-    // Pass 2: クリーンプレート背景ワープ ＋ 4K 有効画素の厳密合成
+    // Pass 2: クリーンプレート背景ワープ ＋ 4K 有効画素の厳密合成（Premultiplied Alpha ＋ Color Unmixing）
     kernel void dibr_composite_cleanplate(
         device const uchar* baseRGB [[buffer(0)]],
         device const uint* warpedDepth [[buffer(1)]],
@@ -545,6 +585,7 @@ public final class StudioMetalDIBR: @unchecked Sendable {
         device const float* bgDepth [[buffer(3)]],
         device uchar* outRGB [[buffer(4)]],
         constant DIBRUniforms& u [[buffer(5)]],
+        device const float* refinedDepth [[buffer(6)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
         int px = int(gid.x);
@@ -553,7 +594,8 @@ public final class StudioMetalDIBR: @unchecked Sendable {
             return;
         }
 
-        int idx = y * u.width + px;
+        int row = y * u.width;
+        int idx = row + px;
         int dst = idx * 3;
         float vv = (float(y) + 0.5f) / float(u.height);
         float uu = (float(px) + 0.5f) / float(u.width);
@@ -575,13 +617,123 @@ public final class StudioMetalDIBR: @unchecked Sendable {
 
         float dOut = decodeDepth(enc);
         float srcX = float(px) - u.eyeSign * (dOut - u.focusVal) * u.halfBaseline;
-        float3 fgOrBgColor = sampleRGBLinear(baseRGB, u.width, y, srcX);
+        float3 fgOrBgColor = (u.softEdgeUnmixing != 0)
+            ? sampleRGBDepthAware(baseRGB, refinedDepth, u.width, y, srcX, dOut, u.tauJump)
+            : sampleRGBLinear(baseRGB, u.width, y, srcX);
+
+        // 前景シルエット最外周（1〜2px）の Premultiplied Alpha ＋ Color Unmixing:
+        // 観測式 C_obs = alpha * F + (1 - alpha) * B_orig から元背景色 B_orig を非除算で逆算除去し、
+        // 視差移動先の新背景 B_new (cleanColor) 上へハローゼロで合成する。
+        // 前景内部・極細 1px 枝・異色ハイライトは安全ガードで 100% 無改変保持。
+        if (u.softEdgeUnmixing != 0) {
+            float srcU = clamp((srcX + 0.5f) / float(u.width), 0.0f, 1.0f);
+            float dOrigBg = sampleFloatBilinear(bgDepth, u.bgW, u.bgH, srcU, vv);
+
+            if (dOut > dOrigBg + 0.055f) {
+                int leftEdgeDist = 3;
+                int rightEdgeDist = 3;
+                for (int k = 1; k <= 2; k++) {
+                    int nxL = px - k;
+                    if (nxL >= 0) {
+                        uint eL = warpedDepth[row + nxL];
+                        if (eL == 0u || (dOut - decodeDepth(eL)) > u.tauJump) {
+                            leftEdgeDist = min(leftEdgeDist, k);
+                        }
+                    }
+                    int nxR = px + k;
+                    if (nxR < u.width) {
+                        uint eR = warpedDepth[row + nxR];
+                        if (eR == 0u || (dOut - decodeDepth(eR)) > u.tauJump) {
+                            rightEdgeDist = min(rightEdgeDist, k);
+                        }
+                    }
+                }
+
+                int minEdgeDist = min(leftEdgeDist, rightEdgeDist);
+                if (minEdgeDist <= 2) {
+                    int srcXi = clamp(int(round(srcX)), 0, u.width - 1);
+                    float3 origBgColor = sampleRGBBilinear2D(bgRGB, u.bgW, u.bgH, srcU, vv);
+
+                    // 前景内側方向の決定（片側境界なら反対側、両側境界ならソース深度最大側）
+                    int inwardDir = 0;
+                    if (leftEdgeDist < rightEdgeDist) {
+                        inwardDir = 1;
+                    } else if (rightEdgeDist < leftEdgeDist) {
+                        inwardDir = -1;
+                    } else {
+                        float dSL = (srcXi > 0) ? refinedDepth[row + srcXi - 1] : -1.0f;
+                        float dSR = (srcXi + 1 < u.width) ? refinedDepth[row + srcXi + 1] : -1.0f;
+                        if (dSL > dSR + 0.005f) {
+                            inwardDir = -1;
+                        } else if (dSR > dSL + 0.005f) {
+                            inwardDir = 1;
+                        }
+                    }
+
+                    // ソース画像上で前景内側 1..3px の純粋前景サンプル F_ref を探索
+                    // （幅 1px の極細枝では内側画素が背景のため見つからず、枝の芯は 100% 保護される）
+                    bool hasRefFG = false;
+                    float3 refFG = fgOrBgColor;
+                    float bestScore = -1.0f;
+                    if (inwardDir != 0) {
+                        for (int step = 1; step <= 3; step++) {
+                            int sx = srcXi + inwardDir * step;
+                            if (sx < 0 || sx >= u.width) break;
+                            float dCand = refinedDepth[row + sx];
+                            if (dCand >= dOut - 0.02f && dCand > dOrigBg + 0.055f) {
+                                float3 cCand = loadRGB(baseRGB, u.width, sx, y);
+                                float distBg2 = dot(cCand - origBgColor, cCand - origBgColor);
+                                // 境界から 2px 内側を優先しつつ背景色から明確に離れた純粋前景を採用
+                                float stepWeight = (step == 1) ? 0.85f : 1.0f;
+                                float score = distBg2 * stepWeight;
+                                if (score > bestScore) {
+                                    bestScore = score;
+                                    refFG = cCand;
+                                    hasRefFG = true;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+
+                    if (hasRefFG) {
+                        float3 v = refFG - origBgColor;
+                        float vLen2 = dot(v, v);
+                        // 色差が小さい（< 24）領域はハローが視認不能かつ射影不安定のため無改変
+                        if (vLen2 >= 576.0f) {
+                            float3 diffObs = fgOrBgColor - origBgColor;
+                            float alphaRaw = clamp(dot(diffObs, v) / vLen2, 0.0f, 1.0f);
+                            if (alphaRaw < 0.96f) {
+                                float3 perp = diffObs - alphaRaw * v;
+                                float relErr = sqrt(dot(perp, perp) / vLen2);
+                                // 直交残差ガード: 第 3 の色（異色ハイライト・別物体）は Unmixing を自動バイパス
+                                if (relErr < 0.38f) {
+                                    float tErr = clamp((relErr - 0.15f) / (0.38f - 0.15f), 0.0f, 1.0f);
+                                    float conf = 1.0f - (tErr * tErr * (3.0f - 2.0f * tErr));
+                                    if (minEdgeDist == 2) {
+                                        conf *= 0.75f;
+                                    }
+                                    float alpha = mix(1.0f, max(0.05f, alphaRaw), conf);
+                                    // 除算ゼロ Premultiplied Alpha Color Unmixing: P_fg = clamp(C_obs - (1 - alpha) * B_orig, 0, alpha * 255)
+                                    float3 premulFG = clamp(fgOrBgColor - (1.0f - alpha) * origBgColor, float3(0.0f), float3(alpha * 255.0f));
+                                    float3 comp = premulFG + (1.0f - alpha) * cleanColor;
+                                    outRGB[dst] = uchar(clamp(int(round(comp.r)), 0, 255));
+                                    outRGB[dst + 1] = uchar(clamp(int(round(comp.g)), 0, 255));
+                                    outRGB[dst + 2] = uchar(clamp(int(round(comp.b)), 0, 255));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         // 背景側フリンジ（穴の背景側の縁だけ穏やかにクリーンプレートへフェザーしてハローを除去）
         // 前景（dOut > dBg + 0.055）および細い枝は一切削らない！
         float blendToClean = 0.0f;
         if (dOut <= dBg + 0.055f) {
-            int row = y * u.width;
             int dirToHole = (u.eyeSign > 0.0f) ? 1 : -1;
             int minHoleDist = u.fringeRadius + 1;
             for (int k = 1; k <= u.fringeRadius; k++) {

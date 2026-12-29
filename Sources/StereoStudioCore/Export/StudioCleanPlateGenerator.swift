@@ -178,6 +178,22 @@ public final class StudioCleanPlateGenerator: @unchecked Sendable {
         preferredAppFolder: String
     ) -> [UInt8]? {
         guard let model = resolveLaMaModel(preferredAppFolder: preferredAppFolder) else { return nil }
+        return runSingleLaMaInference(
+            model: model,
+            workRGB: workRGB,
+            holeMask: holeMask,
+            workW: workW,
+            workH: workH
+        )
+    }
+
+    private static func runSingleLaMaInference(
+        model: MLModel,
+        workRGB: [Float],
+        holeMask: [UInt8],
+        workW: Int,
+        workH: Int
+    ) -> [UInt8]? {
         let lamaSize = 800
 
         var imgPB: CVPixelBuffer? = nil
@@ -268,6 +284,253 @@ public final class StudioCleanPlateGenerator: @unchecked Sendable {
             }
         }
         return outRGB
+    }
+
+    /// タイル分割開始位置を最小タイル数・均等オーバーラップで算出する
+    internal static func computeTileStarts(total: Int, tileSize: Int, overlap: Int) -> [Int] {
+        guard total > tileSize, tileSize > overlap else { return [0] }
+        let effectiveStride = max(1, tileSize - overlap)
+        let count = max(2, Int(ceil(Double(total - overlap) / Double(effectiveStride))))
+        let span = total - tileSize
+        var starts: [Int] = []
+        starts.reserveCapacity(count)
+        for i in 0..<count {
+            let pos = (i == count - 1) ? span : Int((Double(span) * Double(i) / Double(count - 1)).rounded())
+            if starts.last != pos {
+                starts.append(pos)
+            }
+        }
+        return starts
+    }
+
+    /// 2 パス階層型 ROI タイル高解像度インペインティング（Pass A グローバルベース ＋ Pass B 穴あり ROI タイル精細化）。
+    /// - テスト容易性のためインペイント実行関数を注入可能に分離している。
+    /// - Returns: 合成済み高解像度 RGB と、実際に推論されたアクティブ ROI タイル数。
+    internal static func runTiledInpainting(
+        workRGB: [Float],
+        holeMask: [UInt8],
+        workW: Int,
+        workH: Int,
+        globalBaseRGB: [UInt8],
+        tileSize: Int = 800,
+        overlap: Int = 128,
+        maxTileHoleRatio: Double = 0.75,
+        inpaintTile: (_ tileRGB: [Float], _ tileMask: [UInt8], _ tw: Int, _ th: Int) -> [UInt8]?
+    ) -> (rgb: [UInt8], activeTileCount: Int, guardedHugeHoleTileCount: Int) {
+        let workCount = workW * workH
+        guard workCount > 0,
+              workRGB.count >= workCount * 3,
+              holeMask.count >= workCount,
+              globalBaseRGB.count >= workCount * 3 else {
+            return (globalBaseRGB, 0, 0)
+        }
+
+        let xStarts = computeTileStarts(total: workW, tileSize: tileSize, overlap: overlap)
+        let yStarts = computeTileStarts(total: workH, tileSize: tileSize, overlap: overlap)
+
+        var accumR = [Float](repeating: 0, count: workCount)
+        var accumG = [Float](repeating: 0, count: workCount)
+        var accumB = [Float](repeating: 0, count: workCount)
+        var accumW = [Float](repeating: 0, count: workCount)
+
+        var activeTileCount = 0
+        var guardedHugeHoleTileCount = 0
+
+        @inline(__always)
+        func smoothstep01(_ x: Float) -> Float {
+            let t = min(1.0, max(0.0, x))
+            return t * t * (3.0 - 2.0 * t)
+        }
+
+        for y0 in yStarts {
+            let th = min(tileSize, workH - y0)
+            let hasTopNeighbor = y0 > 0
+            let hasBottomNeighbor = (y0 + th) < workH
+            let featherY = Float(max(1, min(overlap, th / 3)))
+
+            for x0 in xStarts {
+                let tw = min(tileSize, workW - x0)
+                let tilePixels = tw * th
+                var tileHoleCount = 0
+                for ty in 0..<th {
+                    let rowOff = (y0 + ty) * workW + x0
+                    for tx in 0..<tw {
+                        if holeMask[rowOff + tx] != 0 {
+                            tileHoleCount += 1
+                        }
+                    }
+                }
+
+                // 穴が 1 画素も無いタイルは推論を完全スキップ（ROI 最適化）
+                if tileHoleCount == 0 {
+                    continue
+                }
+
+                let holeRatio = Double(tileHoleCount) / Double(max(1, tilePixels))
+                let tileOutRGB: [UInt8]
+
+                if holeRatio > maxTileHoleRatio {
+                    // 巨大穴ガード: タイル内の背景コンテキストが不足する場合は Pass A グローバルベースをシームレス採用
+                    guardedHugeHoleTileCount += 1
+                    var fallback = [UInt8](repeating: 0, count: tilePixels * 3)
+                    for ty in 0..<th {
+                        let sRow = (y0 + ty) * workW + x0
+                        let dRow = ty * tw
+                        for tx in 0..<tw {
+                            let s = (sRow + tx) * 3
+                            let d = (dRow + tx) * 3
+                            fallback[d + 0] = globalBaseRGB[s + 0]
+                            fallback[d + 1] = globalBaseRGB[s + 1]
+                            fallback[d + 2] = globalBaseRGB[s + 2]
+                        }
+                    }
+                    tileOutRGB = fallback
+                } else {
+                    var tileRGB = [Float](repeating: 0, count: tilePixels * 3)
+                    var tileMask = [UInt8](repeating: 0, count: tilePixels)
+                    for ty in 0..<th {
+                        let sRow = (y0 + ty) * workW + x0
+                        let dRow = ty * tw
+                        for tx in 0..<tw {
+                            let sIdx = sRow + tx
+                            let dIdx = dRow + tx
+                            tileRGB[dIdx * 3 + 0] = workRGB[sIdx * 3 + 0]
+                            tileRGB[dIdx * 3 + 1] = workRGB[sIdx * 3 + 1]
+                            tileRGB[dIdx * 3 + 2] = workRGB[sIdx * 3 + 2]
+                            tileMask[dIdx] = holeMask[sIdx]
+                        }
+                    }
+
+                    if let inferred = inpaintTile(tileRGB, tileMask, tw, th),
+                       inferred.count >= tilePixels * 3 {
+                        tileOutRGB = inferred
+                        activeTileCount += 1
+                    } else {
+                        // 個別タイル失敗時も Pass A グローバルベースへ安全フォールバック
+                        var fallback = [UInt8](repeating: 0, count: tilePixels * 3)
+                        for ty in 0..<th {
+                            let sRow = (y0 + ty) * workW + x0
+                            let dRow = ty * tw
+                            for tx in 0..<tw {
+                                let s = (sRow + tx) * 3
+                                let d = (dRow + tx) * 3
+                                fallback[d + 0] = globalBaseRGB[s + 0]
+                                fallback[d + 1] = globalBaseRGB[s + 1]
+                                fallback[d + 2] = globalBaseRGB[s + 2]
+                            }
+                        }
+                        tileOutRGB = fallback
+                    }
+                }
+
+                let hasLeftNeighbor = x0 > 0
+                let hasRightNeighbor = (x0 + tw) < workW
+                let featherX = Float(max(1, min(overlap, tw / 3)))
+
+                var weightX = [Float](repeating: 1.0, count: tw)
+                for tx in 0..<tw {
+                    var wx: Float = 1.0
+                    if hasLeftNeighbor && Float(tx) < featherX {
+                        wx *= smoothstep01((Float(tx) + 0.5) / featherX)
+                    }
+                    if hasRightNeighbor && Float(tw - 1 - tx) < featherX {
+                        wx *= smoothstep01((Float(tw - 1 - tx) + 0.5) / featherX)
+                    }
+                    weightX[tx] = max(1e-4, wx)
+                }
+
+                for ty in 0..<th {
+                    var wy: Float = 1.0
+                    if hasTopNeighbor && Float(ty) < featherY {
+                        wy *= smoothstep01((Float(ty) + 0.5) / featherY)
+                    }
+                    if hasBottomNeighbor && Float(th - 1 - ty) < featherY {
+                        wy *= smoothstep01((Float(th - 1 - ty) + 0.5) / featherY)
+                    }
+                    let wyClamped = max(1e-4, wy)
+
+                    let dstRow = (y0 + ty) * workW + x0
+                    let srcRow = ty * tw
+                    for tx in 0..<tw {
+                        let w = weightX[tx] * wyClamped
+                        let dIdx = dstRow + tx
+                        let sOff = (srcRow + tx) * 3
+                        accumR[dIdx] += Float(tileOutRGB[sOff + 0]) * w
+                        accumG[dIdx] += Float(tileOutRGB[sOff + 1]) * w
+                        accumB[dIdx] += Float(tileOutRGB[sOff + 2]) * w
+                        accumW[dIdx] += w
+                    }
+                }
+            }
+        }
+
+        // 最終合成: 非穴画素は高解像度 workRGB を 100% 無劣化保持し、穴画素のみタイル合成結果を適用
+        var outRGB = [UInt8](repeating: 0, count: workCount * 3)
+        for i in 0..<workCount {
+            let off = i * 3
+            if holeMask[i] == 0 {
+                outRGB[off + 0] = UInt8(clamping: Int(workRGB[off + 0].rounded()))
+                outRGB[off + 1] = UInt8(clamping: Int(workRGB[off + 1].rounded()))
+                outRGB[off + 2] = UInt8(clamping: Int(workRGB[off + 2].rounded()))
+            } else if accumW[i] > 1e-6 {
+                let inv = 1.0 / accumW[i]
+                outRGB[off + 0] = UInt8(clamping: Int((accumR[i] * inv).rounded()))
+                outRGB[off + 1] = UInt8(clamping: Int((accumG[i] * inv).rounded()))
+                outRGB[off + 2] = UInt8(clamping: Int((accumB[i] * inv).rounded()))
+            } else {
+                outRGB[off + 0] = globalBaseRGB[off + 0]
+                outRGB[off + 1] = globalBaseRGB[off + 1]
+                outRGB[off + 2] = globalBaseRGB[off + 2]
+            }
+        }
+        return (outRGB, activeTileCount, guardedHugeHoleTileCount)
+    }
+
+    private static func inpaintHighResTiledWithLaMa(
+        workRGB: [Float],
+        holeMask: [UInt8],
+        workW: Int,
+        workH: Int,
+        preferredAppFolder: String
+    ) -> [UInt8]? {
+        guard let model = resolveLaMaModel(preferredAppFolder: preferredAppFolder) else { return nil }
+
+        // Pass A: グローバル 800px LaMa 推論（大域構造・巨大前景裏側の安定ベース）
+        guard let globalBase = runSingleLaMaInference(
+            model: model,
+            workRGB: workRGB,
+            holeMask: holeMask,
+            workW: workW,
+            workH: workH
+        ) else {
+            return nil
+        }
+
+        // 作業解像度が 800px 以下なら単一パスで 1:1 解像度推論済みのため即返却
+        if max(workW, workH) <= 800 {
+            return globalBase
+        }
+
+        // Pass B: 穴ありアクティブ ROI タイルのみ 1:1 解像度（800×800, 128px オーバーラップ）で高精細リファイン
+        let tiled = runTiledInpainting(
+            workRGB: workRGB,
+            holeMask: holeMask,
+            workW: workW,
+            workH: workH,
+            globalBaseRGB: globalBase,
+            tileSize: 800,
+            overlap: 128,
+            maxTileHoleRatio: 0.75
+        ) { tileRGB, tileMask, tw, th in
+            runSingleLaMaInference(
+                model: model,
+                workRGB: tileRGB,
+                holeMask: tileMask,
+                workW: tw,
+                workH: th
+            )
+        }
+        return tiled.rgb
     }
 
     private static func computeCacheKey(
@@ -363,7 +626,12 @@ public final class StudioCleanPlateGenerator: @unchecked Sendable {
         lock.unlock()
 
         let maxDim = max(width, height)
-        let targetMax: Float = options.useLaMa ? 800.0 : 512.0
+        let targetMax: Float
+        if options.highResTileMode {
+            targetMax = options.useLaMa ? 1600.0 : 1024.0
+        } else {
+            targetMax = options.useLaMa ? 800.0 : 512.0
+        }
         let scale: Float = maxDim > Int(targetMax) ? (targetMax / Float(maxDim)) : 1.0
         let baseW = max(16, Int((Float(width) * scale).rounded()))
         let workH = max(16, Int((Float(height) * scale).rounded()))
@@ -685,13 +953,21 @@ public final class StudioCleanPlateGenerator: @unchecked Sendable {
         if options.useLaMa,
            max(workW, workH) >= 320,
            holeCount > 0,
-           let lamaRGB = inpaintColorWithLaMa(
-               workRGB: workRGB,
-               holeMask: holeMask,
-               workW: workW,
-               workH: workH,
-               preferredAppFolder: options.preferredAppFolder
-           ) {
+           let lamaRGB = options.highResTileMode
+            ? inpaintHighResTiledWithLaMa(
+                workRGB: workRGB,
+                holeMask: holeMask,
+                workW: workW,
+                workH: workH,
+                preferredAppFolder: options.preferredAppFolder
+            )
+            : inpaintColorWithLaMa(
+                workRGB: workRGB,
+                holeMask: holeMask,
+                workW: workW,
+                workH: workH,
+                preferredAppFolder: options.preferredAppFolder
+            ) {
             cleanRGB = lamaRGB
             usedLaMa = true
         } else {

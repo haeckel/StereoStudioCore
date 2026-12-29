@@ -1070,6 +1070,317 @@ final class StereoStudioCoreTests: XCTestCase {
         XCTAssertLessThanOrEqual(abs(res.backgroundDepth[leftIdx] - res.backgroundDepth[rightIdx]), 0.02)
     }
 
+    func testDIBRSoftEdgeColorUnmixingEliminatesHaloOnGPUAndCPU() {
+        XCTAssertTrue(StudioMetalDIBR.shared.isAvailable, "Metal DIBR pipeline must be available")
+
+        // GPU 経路 (320x240 >= 65,536) と CPU 経路 (240x120 = 28,800 < 65,536) の両方で完全パリティ検証
+        let configs: [(w: Int, h: Int, label: String)] = [
+            (320, 240, "GPU"),
+            (240, 120, "CPU")
+        ]
+
+        for cfg in configs {
+            let w = cfg.w
+            let h = cfg.h
+            let fgStart = Int(Double(w) * 0.35)
+            let fgEnd = Int(Double(w) * 0.55)
+            let halfBaseline = Double(w) * 0.04 // targetDisparityPercent = 8.0%
+            let shiftF = 0.5 * halfBaseline
+            let shiftPx = Int(shiftF.rounded())
+            // 前景真後ろはダイレーション半径後もしっかり青背景が残り、
+            // 前景右端の左目移動先 (srcBgX ≈ fgEnd - 1 + 2*shift) は確実に緑背景になる位置で分離
+            let bgSplitX = fgEnd + shiftPx
+
+            var baseRGB = [UInt8](repeating: 0, count: w * h * 3)
+            var disp = [Float](repeating: 0.0, count: w * h)
+
+            for y in 0..<h {
+                let inVert = (y >= h / 6 && y < (h * 5) / 6)
+                for x in 0..<w {
+                    let idx = y * w + x
+                    let o = idx * 3
+                    if inVert && x >= fgStart && x < fgEnd {
+                        disp[idx] = 1.0
+                        if x >= fgEnd - 2 {
+                            // 右端境界 2px: 赤前景 (235, 25, 25) 50% ＋ 青元背景 (20, 110, 235) 50% の半透明混色フリンジ
+                            baseRGB[o + 0] = 128
+                            baseRGB[o + 1] = 68
+                            baseRGB[o + 2] = 130
+                        } else if x == fgStart {
+                            // 左端境界 1px: 異色ハイライト（黄色）→ Depth-Aware サンプリング＋直交残差ガードで完全保護されるべき画素
+                            baseRGB[o + 0] = 245
+                            baseRGB[o + 1] = 235
+                            baseRGB[o + 2] = 20
+                        } else {
+                            // 純粋赤前景内部
+                            baseRGB[o + 0] = 235
+                            baseRGB[o + 1] = 25
+                            baseRGB[o + 2] = 25
+                        }
+                    } else if x < bgSplitX {
+                        // 元背景（青）
+                        baseRGB[o + 0] = 20; baseRGB[o + 1] = 110; baseRGB[o + 2] = 235
+                    } else {
+                        // 視差移動先の新背景（緑）
+                        baseRGB[o + 0] = 20; baseRGB[o + 1] = 215; baseRGB[o + 2] = 40
+                    }
+                }
+            }
+
+            StudioCleanPlateGenerator.clearCache()
+            let (leftNaive, _) = StudioVideoDepthSynthesizer.shared.synthesizeStereoPair(
+                baseRGB: baseRGB,
+                width: w,
+                height: h,
+                disparityMap: disp,
+                depthW: w,
+                depthH: h,
+                targetDisparityPercent: 8.0,
+                depthGamma: 1.0,
+                depthContrast: 0.0,
+                focusRatio: 0.5,
+                useLaMaCleanPlate: false,
+                autoCropBorders: false,
+                highResCleanPlate: false,
+                softEdgeUnmixing: false
+            )
+            let (leftUnmixed, _) = StudioVideoDepthSynthesizer.shared.synthesizeStereoPair(
+                baseRGB: baseRGB,
+                width: w,
+                height: h,
+                disparityMap: disp,
+                depthW: w,
+                depthH: h,
+                targetDisparityPercent: 8.0,
+                depthGamma: 1.0,
+                depthContrast: 0.0,
+                focusRatio: 0.5,
+                useLaMaCleanPlate: false,
+                autoCropBorders: false,
+                highResCleanPlate: false,
+                softEdgeUnmixing: true
+            )
+
+            let midY = h / 2
+            let dstRightEdgeX = fgEnd - 1 + shiftPx
+            let edgeOff = (midY * w + dstRightEdgeX) * 3
+
+            // 1. 混色右端境界で、元背景の青ハローが劇的に除去され、新背景の緑が Premultiplied Alpha 合成されていること
+            let naiveB = Int(leftNaive[edgeOff + 2])
+            let unmixedB = Int(leftUnmixed[edgeOff + 2])
+            let naiveG = Int(leftNaive[edgeOff + 1])
+            let unmixedG = Int(leftUnmixed[edgeOff + 1])
+            XCTAssertGreaterThan(naiveB, 100, "[\(cfg.label)] Baseline naive output should retain blue halo (got B=\(naiveB))")
+            XCTAssertLessThan(unmixedB, naiveB - 45, "[\(cfg.label)] Color unmixing must significantly suppress blue halo (naiveB=\(naiveB), unmixedB=\(unmixedB))")
+            XCTAssertGreaterThan(unmixedG, naiveG + 30, "[\(cfg.label)] Premultiplied Alpha must blend new green background (naiveG=\(naiveG), unmixedG=\(unmixedG))")
+
+            // 2. 前景内部は 100% ビット完全一致で無改変であること
+            let innerX = ((fgStart + fgEnd) / 2) + shiftPx
+            let innerOff = (midY * w + innerX) * 3
+            for c in 0..<3 {
+                XCTAssertEqual(leftUnmixed[innerOff + c], leftNaive[innerOff + c], "[\(cfg.label)] Foreground interior must remain bit-identical on channel \(c)")
+            }
+
+            // 3. 左端の異色ハイライト（黄色）は Depth-Aware サンプリング＋直交残差ガードにより青汚染せず保護されること
+            //    (srcX = fgStart + 0.2 等の同深度サブピクセル補間時は 0.8*235 + 0.2*25 = 193 となるため > 185 を検証)
+            let dstLeftEdgeX = fgStart + shiftPx
+            let leftOff = (midY * w + dstLeftEdgeX) * 3
+            XCTAssertGreaterThan(leftUnmixed[leftOff + 0], 210, "[\(cfg.label)] Yellow highlight R must be protected")
+            XCTAssertGreaterThan(leftUnmixed[leftOff + 1], 185, "[\(cfg.label)] Yellow highlight G must be protected")
+            XCTAssertLessThan(leftUnmixed[leftOff + 2], 45, "[\(cfg.label)] Yellow highlight B must not be contaminated by blue background")
+        }
+    }
+
+    func testCleanPlateHighResTileModeROISkippingSeamSmoothnessAndHugeHoleGuard() {
+        // 1. タイル開始座標の均等オーバーラップ配置検証
+        XCTAssertEqual(StudioCleanPlateGenerator.computeTileStarts(total: 800, tileSize: 800, overlap: 128), [0])
+        XCTAssertEqual(StudioCleanPlateGenerator.computeTileStarts(total: 1400, tileSize: 800, overlap: 128), [0, 600])
+        XCTAssertEqual(StudioCleanPlateGenerator.computeTileStarts(total: 1600, tileSize: 800, overlap: 128), [0, 400, 800])
+
+        let workW = 1400
+        let workH = 900
+        let count = workW * workH
+
+        // 非穴領域に高周波チェッカー模様を置き、元画素 100% 保持も同時に検証
+        var workRGB = [Float](repeating: 0, count: count * 3)
+        var globalBaseRGB = [UInt8](repeating: 0, count: count * 3)
+        for y in 0..<workH {
+            for x in 0..<workW {
+                let idx = (y * workW + x) * 3
+                let r = UInt8((x * 3 + y) % 256)
+                let g = UInt8((x + y * 5) % 256)
+                let b = UInt8((x * 7 + y * 2) % 256)
+                workRGB[idx + 0] = Float(r)
+                workRGB[idx + 1] = Float(g)
+                workRGB[idx + 2] = Float(b)
+                globalBaseRGB[idx + 0] = 50
+                globalBaseRGB[idx + 1] = 180
+                globalBaseRGB[idx + 2] = 90
+            }
+        }
+
+        // 2. ROI スキップ検証: 左側タイルのみに穴を置いた場合、右側 2 タイルは推論されないこと
+        var leftOnlyMask = [UInt8](repeating: 0, count: count)
+        for y in 150..<260 {
+            for x in 100..<250 {
+                leftOnlyMask[y * workW + x] = 255
+            }
+        }
+        var roiCallCount = 0
+        let roiRes = StudioCleanPlateGenerator.runTiledInpainting(
+            workRGB: workRGB,
+            holeMask: leftOnlyMask,
+            workW: workW,
+            workH: workH,
+            globalBaseRGB: globalBaseRGB,
+            tileSize: 800,
+            overlap: 128
+        ) { _, _, tw, th in
+            roiCallCount += 1
+            var filled = [UInt8](repeating: 0, count: tw * th * 3)
+            for i in 0..<(tw * th) {
+                filled[i * 3 + 0] = 40; filled[i * 3 + 1] = 150; filled[i * 3 + 2] = 210
+            }
+            return filled
+        }
+        XCTAssertEqual(roiCallCount, 2, "Only the 2 left tiles containing holes should be inferred; right 2 tiles must be skipped")
+        XCTAssertEqual(roiRes.activeTileCount, 2)
+        XCTAssertEqual(roiRes.guardedHugeHoleTileCount, 0)
+
+        // 非穴領域は元画素 workRGB と 100% ビット一致すること
+        let nonHoleIdx = (500 * workW + 1100) * 3
+        XCTAssertEqual(roiRes.rgb[nonHoleIdx + 0], UInt8(workRGB[nonHoleIdx + 0]))
+        XCTAssertEqual(roiRes.rgb[nonHoleIdx + 1], UInt8(workRGB[nonHoleIdx + 1]))
+        XCTAssertEqual(roiRes.rgb[nonHoleIdx + 2], UInt8(workRGB[nonHoleIdx + 2]))
+
+        // 3. オーバーラップ帯域 (x = 600..<800) を跨ぐ水平穴でのシームレス合成検証
+        var seamMask = [UInt8](repeating: 0, count: count)
+        for y in 300..<420 {
+            for x in 550..<850 {
+                seamMask[y * workW + x] = 255
+            }
+        }
+        let seamRes = StudioCleanPlateGenerator.runTiledInpainting(
+            workRGB: workRGB,
+            holeMask: seamMask,
+            workW: workW,
+            workH: workH,
+            globalBaseRGB: globalBaseRGB,
+            tileSize: 800,
+            overlap: 128
+        ) { _, _, tw, th in
+            var filled = [UInt8](repeating: 0, count: tw * th * 3)
+            for i in 0..<(tw * th) {
+                filled[i * 3 + 0] = 42; filled[i * 3 + 1] = 152; filled[i * 3 + 2] = 212
+            }
+            return filled
+        }
+        let testY = 360
+        for x in 551..<850 {
+            let p0 = (testY * workW + (x - 1)) * 3
+            let p1 = (testY * workW + x) * 3
+            for c in 0..<3 {
+                XCTAssertLessThanOrEqual(abs(Int(seamRes.rgb[p1 + c]) - Int(seamRes.rgb[p0 + c])), 1, "Tile overlap seam discontinuity at x=\(x), c=\(c)")
+            }
+        }
+
+        // 4. 巨大穴ガード (> 75%) 検証: 穴面積 85% 超のタイルはモック破綻色ではなく Pass A グローバルへフォールバックすること
+        var hugeMask = [UInt8](repeating: 0, count: count)
+        for y in 0..<800 {
+            for x in 0..<760 {
+                hugeMask[y * workW + x] = 255
+            }
+        }
+        let hugeRes = StudioCleanPlateGenerator.runTiledInpainting(
+            workRGB: workRGB,
+            holeMask: hugeMask,
+            workW: workW,
+            workH: workH,
+            globalBaseRGB: globalBaseRGB,
+            tileSize: 800,
+            overlap: 128,
+            maxTileHoleRatio: 0.75
+        ) { _, _, tw, th in
+            // 推論が走った場合に識別できる破綻マゼンタ色
+            var bad = [UInt8](repeating: 0, count: tw * th * 3)
+            for i in 0..<(tw * th) {
+                bad[i * 3 + 0] = 255; bad[i * 3 + 1] = 0; bad[i * 3 + 2] = 255
+            }
+            return bad
+        }
+        XCTAssertGreaterThanOrEqual(hugeRes.guardedHugeHoleTileCount, 1)
+        let centerHuge = (400 * workW + 300) * 3
+        XCTAssertEqual(hugeRes.rgb[centerHuge + 0], 50, "Huge hole tile must fall back to Pass A globalBaseRGB R")
+        XCTAssertEqual(hugeRes.rgb[centerHuge + 1], 180, "Huge hole tile must fall back to Pass A globalBaseRGB G")
+        XCTAssertEqual(hugeRes.rgb[centerHuge + 2], 90, "Huge hole tile must fall back to Pass A globalBaseRGB B")
+
+        // 5. generate(..., highResTileMode: true) で作業解像度が従来上限 (512px) を超えて 1024px へ引き上がること
+        StudioCleanPlateGenerator.clearCache()
+        let hiW = 1920, hiH = 1080
+        let hiRGB = [UInt8](repeating: 100, count: hiW * hiH * 3)
+        let hiDepth = [Float](repeating: 0.8, count: hiW * hiH)
+        let hiRes = StudioCleanPlateGenerator.generate(
+            baseRGB: hiRGB,
+            width: hiW,
+            height: hiH,
+            depthMap: hiDepth,
+            depthW: hiW,
+            depthH: hiH,
+            options: StudioCleanPlateOptions(useLaMa: false, depthConvention: .nearIsZero, highResTileMode: true)
+        )
+        XCTAssertEqual(max(hiRes.width, hiRes.height), 1024, "highResTileMode (Push-Pull) should elevate max work dimension to 1024px")
+    }
+
+    func testCleanPlateHighResTileModeEquirectangularSeamContinuity() {
+        let w = 1280
+        let h = 640
+        var baseRGB = [UInt8](repeating: 0, count: w * h * 3)
+        var depthNearIsZero = [Float](repeating: 0.9, count: w * h)
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = y * w + x
+                let wrapsSeamFG = (x < 96 || x >= w - 96) && (y >= 80 && y < h - 80)
+                if wrapsSeamFG {
+                    baseRGB[idx * 3] = 235; baseRGB[idx * 3 + 1] = 25; baseRGB[idx * 3 + 2] = 25
+                    depthNearIsZero[idx] = 0.1
+                } else {
+                    baseRGB[idx * 3] = 35; baseRGB[idx * 3 + 1] = 130; baseRGB[idx * 3 + 2] = 215
+                    depthNearIsZero[idx] = 0.9
+                }
+            }
+        }
+
+        StudioCleanPlateGenerator.clearCache()
+        let res = StudioCleanPlateGenerator.generate(
+            baseRGB: baseRGB,
+            width: w,
+            height: h,
+            depthMap: depthNearIsZero,
+            depthW: w,
+            depthH: h,
+            options: StudioCleanPlateOptions(
+                useLaMa: false,
+                depthConvention: .nearIsZero,
+                isEquirectangular: true,
+                highResTileMode: true,
+                preferredAppFolder: "PanorStereo"
+            )
+        )
+
+        XCTAssertEqual(res.width, 1024)
+        XCTAssertEqual(res.height, 512)
+
+        let midY = res.height / 2
+        let leftIdx = midY * res.width + 0
+        let rightIdx = midY * res.width + (res.width - 1)
+        for c in 0..<3 {
+            let diff = abs(Int(res.backgroundRGB[leftIdx * 3 + c]) - Int(res.backgroundRGB[rightIdx * 3 + c]))
+            XCTAssertLessThanOrEqual(diff, 3, "High-res equirectangular seam RGB diff on channel \(c): \(diff)")
+        }
+        XCTAssertLessThanOrEqual(abs(res.backgroundDepth[leftIdx] - res.backgroundDepth[rightIdx]), 0.02)
+    }
+
     // MARK: - Phase 1: 5-App Unified Infrastructure Tests
 
     func testModelLocatorIncludes2DtoStereoBidirectionalSharing() throws {
