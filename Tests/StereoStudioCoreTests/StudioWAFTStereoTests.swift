@@ -381,4 +381,252 @@ final class StudioWAFTStereoTests: XCTestCase {
         // 2DtoStereo 設定画面が ForEach(StudioAuxiliaryModel.allCases) を使うため、既存 3 モデルから増やさないことを保証
         XCTAssertEqual(StudioAuxiliaryModel.allCases.map(\.rawValue), ["ddcolor_large", "ddcolor_tiny", "lama_inpaint"])
     }
+
+    // MARK: - 7. Patch Regression Tests (Near-Zero Retry, dFar & Mask Bleed, Dark Textureless Gate 3, kern.osversion)
+
+    func testBoundaryNearZeroRetrySensitivityAndCardMaskDenominator() {
+        let w = 64, h = 64
+        let n = w * h
+        var dispSrc = [Float](repeating: -10.0, count: n)
+        for i in (n / 2)..<n { dispSrc[i] = 10.0 }
+        let normalUnc = [Float](repeating: 1.0, count: n)
+
+        // (A) 有効画素の 3% が境界近傍 (d'_B = 1.5px <= 2.0px, ただし > 0.5px):
+        //     1 回目 (canRetry=true) は shift=96 リトライを発動、2 回目 (canRetry=false) は正常通過
+        var nearZeroShifted = [Float](repeating: 30.0, count: n)
+        let nearCount = Int(Double(n) * 0.03)
+        for i in 0..<nearCount { nearZeroShifted[i] = 1.5 }
+
+        let opts = StudioWAFTStereoOptions()
+        let firstEval = StudioWAFTStereoReliabilityGate.evaluateOutputs(
+            shiftedBucketDisp: nearZeroShifted,
+            disparitySourcePx: dispSrc,
+            uncertaintyBucketPx: normalUnc,
+            width: w, height: h,
+            options: opts,
+            canRetryWithLargerShift: true
+        )
+        XCTAssertFalse(firstEval.isReliable)
+        XCTAssertTrue(firstEval.needsShiftRetry, "3% near-zero pixels (<=2.0px) must trigger shift=96 retry")
+
+        let retryEval = StudioWAFTStereoReliabilityGate.evaluateOutputs(
+            shiftedBucketDisp: nearZeroShifted,
+            disparitySourcePx: dispSrc,
+            uncertaintyBucketPx: normalUnc,
+            width: w, height: h,
+            options: opts,
+            canRetryWithLargerShift: false
+        )
+        XCTAssertTrue(retryEval.isReliable, "After retry, only severe <=0.5px >= 10% should fail Gate 2")
+        XCTAssertFalse(retryEval.needsShiftRetry)
+
+        // (B) cardMask 外に 30% の 0.0 張り付きがあっても、有効マスク内が 0% ならリトライ発動しない（有効マスク母数検証）
+        var mask = [UInt8](repeating: 255, count: n)
+        var maskedShifted = [Float](repeating: 35.0, count: n)
+        for y in 0..<20 { // ~31% of image height masked out
+            for x in 0..<w {
+                let idx = y * w + x
+                mask[idx] = 0
+                maskedShifted[idx] = 0.0
+            }
+        }
+        var maskedOpts = StudioWAFTStereoOptions()
+        maskedOpts.cardMask = mask
+        maskedOpts.cardMaskWidth = w
+        maskedOpts.cardMaskHeight = h
+        let maskEval = StudioWAFTStereoReliabilityGate.evaluateOutputs(
+            shiftedBucketDisp: maskedShifted,
+            disparitySourcePx: dispSrc,
+            uncertaintyBucketPx: normalUnc,
+            width: w, height: h,
+            options: maskedOpts,
+            canRetryWithLargerShift: true
+        )
+        XCTAssertTrue(maskEval.isReliable)
+        XCTAssertFalse(maskEval.needsShiftRetry)
+    }
+
+    func testRefinerPreservesHighUncertaintyFarSkyAndBlocksCardMaskBleed() {
+        let fullW = 192, fullH = 192
+        let lowW = 96, lowH = 96
+        let geom = StudioWAFTStereoResamplingGeometry(
+            sourceWidth: fullW, sourceHeight: fullH,
+            bucketWidth: 128, bucketHeight: 128, shiftBucket: 16
+        )
+
+        // ガイド RGB とアーチ風マスク（上部 2 隅 24x24 をマスク外）
+        var guideRGB = [UInt8](repeating: 0, count: fullW * fullH * 3)
+        var cardMask = [UInt8](repeating: 255, count: fullW * fullH)
+        for y in 0..<fullH {
+            for x in 0..<fullW {
+                let idx = y * fullW + x
+                let isOutsideCorner = (y < 24 && (x < 24 || x >= fullW - 24))
+                if isOutsideCorner {
+                    cardMask[idx] = 0
+                    continue
+                }
+                if y < fullH / 3 {
+                    // 空（明るいグレー）
+                    guideRGB[idx * 3] = 190; guideRGB[idx * 3 + 1] = 188; guideRGB[idx * 3 + 2] = 180
+                } else if y < (2 * fullH) / 3 {
+                    // 教会ファサード（オフホワイト）
+                    guideRGB[idx * 3] = 225; guideRGB[idx * 3 + 1] = 220; guideRGB[idx * 3 + 2] = 210
+                } else {
+                    // 手前建物（暗めのレンガ）
+                    guideRGB[idx * 3] = 95; guideRGB[idx * 3 + 1] = 80; guideRGB[idx * 3 + 2] = 70
+                }
+            }
+        }
+
+        // 低解像度 WAFT 出力:
+        // - 上 1/3 (空・最遠): disp=-26px, 中程度不確実性 unc=5.0px (weight ~ 0.31 < 0.35 -> 旧実装では dFar から除外され黒潰れ)
+        // - 中 1/3 (教会):     disp=-10px, 高信頼 unc=1.0px
+        // - 下 1/3 (手前):     disp=+6px,  高信頼 unc=1.0px
+        // - マスク外コーナー:   極端な前景ダミー値 disp=+80px, unc=0.5px（境界へ白滲みしてはならない）
+        var dispLow = [Float](repeating: 0, count: lowW * lowH)
+        var uncLow = [Float](repeating: 1.0, count: lowW * lowH)
+        for y in 0..<lowH {
+            for x in 0..<lowW {
+                let idx = y * lowW + x
+                let isOutsideCorner = (y < 12 && (x < 12 || x >= lowW - 12))
+                if isOutsideCorner {
+                    dispLow[idx] = 80.0
+                    uncLow[idx] = 0.5
+                } else if y < lowH / 3 {
+                    dispLow[idx] = -26.0
+                    uncLow[idx] = 5.0
+                } else if y < (2 * lowH) / 3 {
+                    dispLow[idx] = -10.0
+                    uncLow[idx] = 1.0
+                } else {
+                    dispLow[idx] = 6.0
+                    uncLow[idx] = 1.0
+                }
+            }
+        }
+
+        let diag = StudioWAFTStereoDiagnostics(
+            usedComputeUnitsLabel: "test", usedRetryShift: false, appliedShiftBucket: 16,
+            zeroClippedRatio: 0, nonFiniteRatio: 0, mixLapMedianBucketPx: 1.5,
+            mixLapHighUncRatio: 0.0, disparitySpanSourcePx: 32.0,
+            precheckRAFTBucketDYP50: nil, precheckRAFTBucketDYP90: nil, unreliableReason: nil
+        )
+        let waftRes = StudioWAFTStereoResult(
+            width: lowW, height: lowH, sourceWidth: fullW, sourceHeight: fullH,
+            geometry: geom,
+            disparitySourcePx: dispLow,
+            uncertaintyBucketPx: uncLow,
+            uncertaintySourcePx: uncLow,
+            isReliable: true, diagnostics: diag, elapsedMs: 1.0
+        )
+
+        for useMetal in [false, true] {
+            let opts = StudioWAFTStereoDepthRefinerOptions(useMetalGuidedFilter: useMetal)
+            guard let out = StudioWAFTStereoDepthRefiner.refine(
+                guidePrimaryRGB: guideRGB,
+                width: fullW, height: fullH,
+                waftResult: waftRes,
+                cardMask: cardMask,
+                shiftDeltaX: 0.0,
+                options: opts
+            ) else {
+                XCTFail("refine returned nil (useMetal=\(useMetal))")
+                return
+            }
+
+            // dFar が空の -26px まで拡張されているため、教会 (-10px) は約 0.5 付近で黒潰れしない
+            let skyVal = out.disparityNearHigh[16 * fullW + (fullW / 2)]
+            let churchVal = out.disparityNearHigh[(fullH / 2) * fullW + (fullW / 2)]
+            let nearVal = out.disparityNearHigh[(fullH - 20) * fullW + (fullW / 2)]
+            XCTAssertLessThan(skyVal, 0.15, "useMetal=\(useMetal)")
+            XCTAssertGreaterThan(churchVal, 0.35, "Church facade must not be crushed near 0 (useMetal=\(useMetal))")
+            XCTAssertLessThan(churchVal, 0.70, "useMetal=\(useMetal)")
+            XCTAssertGreaterThan(nearVal, 0.85, "useMetal=\(useMetal)")
+
+            // アーチ外は厳密に 0.0、かつアーチ境界直近の空 (x=26, y=10) にマスク外 +80px の白滲みがない
+            XCTAssertEqual(out.disparityNearHigh[4 * fullW + 4], 0.0, accuracy: 1e-6)
+            let nearMaskEdgeSky = out.disparityNearHigh[10 * fullW + 26]
+            XCTAssertLessThan(nearMaskEdgeSky, 0.20, "Outside-mask spike must not bleed across arch edge (useMetal=\(useMetal))")
+        }
+    }
+
+    func testGate3ExcludesDarkTexturelessBackgroundButCatchesTrueCollapse() {
+        let w = 64, h = 64
+        let n = w * h
+        let shifted = [Float](repeating: 40.0, count: n)
+        var dispSrc = [Float](repeating: -10.0, count: n)
+        var unc = [Float](repeating: 1.2, count: n)
+        var luma = [Float](repeating: 12.0, count: n)
+
+        // 上 55% = 漆黒無テクスチャ宇宙背景 (luma=12, grad=0, unc=9.5px)
+        // 下 45% = クレーター模様のある満月 (luma=140..170 市松模様, unc=1.2px, disp=+12px)
+        let splitRow = Int(Double(h) * 0.55)
+        for y in 0..<h {
+            for x in 0..<w {
+                let idx = y * w + x
+                if y < splitRow {
+                    luma[idx] = 12.0
+                    unc[idx] = 9.5
+                    dispSrc[idx] = -15.0
+                } else {
+                    luma[idx] = ((x + y) & 1) == 0 ? 140.0 : 175.0
+                    unc[idx] = 1.2
+                    dispSrc[idx] = 12.0
+                }
+            }
+        }
+
+        let opts = StudioWAFTStereoOptions()
+
+        // (A) 漆黒無テクスチャ背景を除外すれば満月領域は健全 -> reliable == true
+        let moonEval = StudioWAFTStereoReliabilityGate.evaluateOutputs(
+            shiftedBucketDisp: shifted,
+            disparitySourcePx: dispSrc,
+            uncertaintyBucketPx: unc,
+            width: w, height: h,
+            options: opts,
+            canRetryWithLargerShift: false,
+            validBucketLuma: luma
+        )
+        XCTAssertTrue(moonEval.isReliable, "Dark textureless space must not trigger Gate 3 false positive")
+        XCTAssertLessThan(moonEval.mixLapMedianBucketPx, 2.0)
+
+        // (B) 有テクスチャ満月領域自体が崩壊 (unc=8.5px) していれば確実に検知 -> reliable == false
+        let collapsedUnc = [Float](repeating: 8.5, count: n)
+        let trueCollapse = StudioWAFTStereoReliabilityGate.evaluateOutputs(
+            shiftedBucketDisp: shifted,
+            disparitySourcePx: dispSrc,
+            uncertaintyBucketPx: collapsedUnc,
+            width: w, height: h,
+            options: opts,
+            canRetryWithLargerShift: false,
+            validBucketLuma: luma
+        )
+        XCTAssertFalse(trueCollapse.isReliable)
+
+        // (C) 画像全体が真っ黒無テクスチャ（故障画像）かつ高不確実性 -> 10% 下限ガードにより確実に拒否
+        let allBlackLuma = [Float](repeating: 5.0, count: n)
+        let allBlackCollapse = StudioWAFTStereoReliabilityGate.evaluateOutputs(
+            shiftedBucketDisp: shifted,
+            disparitySourcePx: dispSrc,
+            uncertaintyBucketPx: collapsedUnc,
+            width: w, height: h,
+            options: opts,
+            canRetryWithLargerShift: false,
+            validBucketLuma: allBlackLuma
+        )
+        XCTAssertFalse(allBlackCollapse.isReliable, "Fully dark degenerate image must not bypass Gate 3")
+    }
+
+    func testCurrentOSBuildIdentifierIsLocaleIndependentAndNonEmpty() {
+        let b1 = StudioStereoDepthModel.currentOSBuildIdentifier()
+        let b2 = StudioStereoDepthModel.currentOSBuildIdentifier()
+        XCTAssertFalse(b1.isEmpty)
+        XCTAssertEqual(b1, b2)
+        // 日本語・英語のロケール文字列 ("Version", "バージョン", スペース) を含まない不変ビルド番号形式
+        XCTAssertFalse(b1.contains(" "))
+        XCTAssertFalse(b1.contains("Version"))
+        XCTAssertFalse(b1.contains("バージョン"))
+        XCTAssertTrue(b1.unicodeScalars.allSatisfy { $0.isASCII })
+    }
 }

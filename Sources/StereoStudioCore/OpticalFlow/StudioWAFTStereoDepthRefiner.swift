@@ -128,43 +128,74 @@ public enum StudioWAFTStereoDepthRefiner {
         // 1. MixLaplace 信頼度重み算出 & windowShiftX 差分適用
         // ViewStereo 規約: windowShiftX が +Δtx 増えるとパララックス p_eff = p + Δtx（奥へ移動）→ 近接度 d = -p_eff = d_orig - Δtx
         let deltaF = Float(shiftDeltaX)
-        let weights = computeConfidenceWeights(uncertaintyBucketPx: waftResult.uncertaintyBucketPx, options: options)
+        var weights = computeConfidenceWeights(uncertaintyBucketPx: waftResult.uncertaintyBucketPx, options: options)
         var effectiveDisp = [Float](repeating: 0, count: lowCount)
         for i in 0..<lowCount {
             let v = waftResult.disparitySourcePx[i]
             effectiveDisp[i] = v.isFinite ? (v - deltaF) : 0.0
         }
 
-        // 2. 高信頼度＆cardMask 内画素のみで正規化レンジ [dFar (P2), dNear (P98)] を決定
+        // 2. 有効マスク内画素のみで正規化レンジ [dFar, dNear] を決定
+        //    - dNear (P98): 高信頼度画素のみ（手前の極端スパイク抑制）
+        //    - dFar: 高信頼度 P2 に加え、極端な崩壊外れ値 (unc > 7.5px / 最低重み張り付き) を除いた
+        //            有効マスク内全画素の P1.5 も加味し、空や遠景ファサードの黒潰れ切り捨てを防止する。
         let hasMask = (cardMask?.count == width * height)
+        var lowMaskValid = [Bool](repeating: true, count: lowCount)
         var highConfSamples: [Float] = []
+        var relaxedFarSamples: [Float] = []
         var allMaskedSamples: [Float] = []
         highConfSamples.reserveCapacity(lowCount / 2)
+        relaxedFarSamples.reserveCapacity(lowCount / 2)
         allMaskedSamples.reserveCapacity(lowCount / 2)
+
+        let relaxedMinWeight = max(options.minConfidenceWeight * 1.5, 0.08)
 
         for y in 0..<lh {
             let my = hasMask ? min(height - 1, (y * height) / max(1, lh)) : 0
             let row = y * lw
             for x in 0..<lw {
+                let idx = row + x
                 if hasMask, let mask = cardMask {
                     let mx = min(width - 1, (x * width) / max(1, lw))
-                    if mask[my * width + mx] < 128 { continue }
+                    if mask[my * width + mx] < 128 {
+                        lowMaskValid[idx] = false
+                        // マスク外（アーチ外等）の重みを下限へ落とし、Guided Filter の境界滲みを抑止
+                        weights[idx] = options.minConfidenceWeight
+                        continue
+                    }
                 }
-                let idx = row + x
                 let d = effectiveDisp[idx]
                 guard d.isFinite else { continue }
                 allMaskedSamples.append(d)
-                if weights[idx] >= options.rangeStatMinWeight {
+                let w = weights[idx]
+                if w >= options.rangeStatMinWeight {
                     highConfSamples.append(d)
+                }
+                let u = waftResult.uncertaintyBucketPx[idx]
+                if w > relaxedMinWeight && u.isFinite && u <= 7.5 {
+                    relaxedFarSamples.append(d)
                 }
             }
         }
 
-        var rangeSamples = highConfSamples.count >= 64 ? highConfSamples : allMaskedSamples
-        guard rangeSamples.count >= 16 else { return nil }
-        rangeSamples.sort()
-        let dFar = Double(rangeSamples[Int(Double(rangeSamples.count - 1) * 0.02)])
-        let dNear = Double(rangeSamples[Int(Double(rangeSamples.count - 1) * 0.98)])
+        var primarySamples = highConfSamples.count >= 64 ? highConfSamples : allMaskedSamples
+        guard primarySamples.count >= 16 else { return nil }
+        primarySamples.sort()
+        let dFarHigh = Double(primarySamples[Int(Double(primarySamples.count - 1) * 0.02)])
+        let dNear = Double(primarySamples[Int(Double(primarySamples.count - 1) * 0.98)])
+        let highSpan = max(options.minDisparitySpanPx, dNear - dFarHigh)
+
+        let dFar: Double
+        if relaxedFarSamples.count >= 64 {
+            relaxedFarSamples.sort()
+            let pRelaxedFar = Double(relaxedFarSamples[Int(Double(relaxedFarSamples.count - 1) * 0.015)])
+            // 空・最遠部まで自然に拡張しつつ、極端な孤立スパイクでの過度なレンジ圧迫を防ぐ安全クランプ
+            let minAllowedFar = dFarHigh - max(12.0, highSpan * 0.75)
+            dFar = max(minAllowedFar, min(dFarHigh, pRelaxedFar))
+        } else {
+            dFar = dFarHigh
+        }
+
         let span = max(options.minDisparitySpanPx, dNear - dFar)
         let invSpan = Float(1.0 / span)
         let dFarF = Float(dFar)
@@ -172,6 +203,57 @@ public enum StudioWAFTStereoDepthRefiner {
         var normLow = [Float](repeating: 0, count: lowCount)
         for i in 0..<lowCount {
             normLow[i] = min(1.0, max(0.0, (effectiveDisp[i] - dFarF) * invSpan))
+        }
+
+        // cardMask 外に WAFT 生値の極端な前景値等が残留してアーチ内縁へ滲むのを防ぐため、
+        // マスク外画素を最近傍の有効画素値で 1 パス水平＋垂直延長してから Guided Filter へ渡す。
+        if hasMask {
+            var resolved = lowMaskValid
+            for y in 0..<lh {
+                let row = y * lw
+                var lastValid: Float? = nil
+                for x in 0..<lw {
+                    let idx = row + x
+                    if resolved[idx] {
+                        lastValid = normLow[idx]
+                    } else if let v = lastValid {
+                        normLow[idx] = v
+                        resolved[idx] = true
+                    }
+                }
+                lastValid = nil
+                for x in stride(from: lw - 1, through: 0, by: -1) {
+                    let idx = row + x
+                    if resolved[idx] {
+                        lastValid = normLow[idx]
+                    } else if let v = lastValid {
+                        normLow[idx] = v
+                        resolved[idx] = true
+                    }
+                }
+            }
+            for x in 0..<lw {
+                var lastValid: Float? = nil
+                for y in 0..<lh {
+                    let idx = y * lw + x
+                    if resolved[idx] {
+                        lastValid = normLow[idx]
+                    } else if let v = lastValid {
+                        normLow[idx] = v
+                        resolved[idx] = true
+                    }
+                }
+                lastValid = nil
+                for y in stride(from: lh - 1, through: 0, by: -1) {
+                    let idx = y * lw + x
+                    if resolved[idx] {
+                        lastValid = normLow[idx]
+                    } else if let v = lastValid {
+                        normLow[idx] = v
+                        resolved[idx] = true
+                    }
+                }
+            }
         }
 
         // 3. 低解像度ガイド RGB 作成 → 軽量 MPSImageGuidedFilter 2 パス（weightsTexture 付き）

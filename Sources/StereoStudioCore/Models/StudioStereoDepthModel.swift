@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Stereo Studio シリーズのオンデマンド実写ステレオ深度推定モデル定義。
@@ -264,9 +265,26 @@ public enum StudioStereoDepthModel: String, CaseIterable, Identifiable, Sendable
         try data.write(to: url, options: .atomic)
     }
 
+    /// ロケール非依存の macOS ビルド識別子（`sysctlbyname("kern.osversion")`、例: `"26B131"`）を返す。
+    /// 取得失敗時は数値 OS バージョン表記（例: `"27.2.1"`）へフォールバックする。
+    public static func currentOSBuildIdentifier() -> String {
+        var size: size_t = 0
+        if sysctlbyname("kern.osversion", nil, &size, nil, 0) == 0, size > 1 {
+            var buf = [CChar](repeating: 0, count: size)
+            if sysctlbyname("kern.osversion", &buf, &size, nil, 0) == 0 {
+                let raw = String(cString: buf).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !raw.isEmpty {
+                    return raw
+                }
+            }
+        }
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        return "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)"
+    }
+
     /// 現在の OS ビルドとモデルダイジェストに対して ANE プリウォーム済みキャッシュが有効か判定する
     public func isANEPrewarmCacheValid(
-        currentOSVersion: String = ProcessInfo.processInfo.operatingSystemVersionString,
+        currentOSVersion: String = StudioStereoDepthModel.currentOSBuildIdentifier(),
         expectedDigestOverride: String? = nil,
         overrideAppSupportBaseURL: URL? = nil,
         fileManager: FileManager = .default

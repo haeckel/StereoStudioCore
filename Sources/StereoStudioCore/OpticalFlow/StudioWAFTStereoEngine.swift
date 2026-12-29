@@ -237,6 +237,14 @@ public struct StudioWAFTStereoOptions: Sendable {
     public var mixLapHighUncThresholdPx: Double
     public var maxMixLapHighUncRatio: Double
     public var minDisparitySpanPx: Double
+    /// 1 回目シフトで `retryShiftBucket` へ昇格させる境界近傍バケット視差閾値 [バケット px]（既定 2.0 px）
+    public var retryNearZeroThresholdPx: Float
+    /// 1 回目シフトで `retryShiftBucket` へ昇格させる境界近傍画素率（有効マスク内母数、既定 2.5%）
+    public var retryNearZeroRatio: Double
+    /// Gate 3 統計から除外する暗部・無テクスチャ領域の輝度上限 `[0, 255]`（既定 80.0）
+    public var gate3DarkTexturelessMaxLuma: Float
+    /// Gate 3 統計から除外する暗部・無テクスチャ領域の 4 近傍勾配上限 `[0, 255]`（既定 4.0）
+    public var gate3DarkTexturelessMaxGrad: Float
 
     public init(
         initialShiftBucket: Int = 52,
@@ -254,7 +262,11 @@ public struct StudioWAFTStereoOptions: Sendable {
         maxMixLapMedianBucketPx: Double = 4.0,
         mixLapHighUncThresholdPx: Double = 6.0,
         maxMixLapHighUncRatio: Double = 0.40,
-        minDisparitySpanPx: Double = 0.5
+        minDisparitySpanPx: Double = 0.5,
+        retryNearZeroThresholdPx: Float = 2.0,
+        retryNearZeroRatio: Double = 0.025,
+        gate3DarkTexturelessMaxLuma: Float = 80.0,
+        gate3DarkTexturelessMaxGrad: Float = 4.0
     ) {
         self.initialShiftBucket = initialShiftBucket
         self.retryShiftBucket = retryShiftBucket
@@ -272,6 +284,10 @@ public struct StudioWAFTStereoOptions: Sendable {
         self.mixLapHighUncThresholdPx = mixLapHighUncThresholdPx
         self.maxMixLapHighUncRatio = maxMixLapHighUncRatio
         self.minDisparitySpanPx = minDisparitySpanPx
+        self.retryNearZeroThresholdPx = retryNearZeroThresholdPx
+        self.retryNearZeroRatio = retryNearZeroRatio
+        self.gate3DarkTexturelessMaxLuma = gate3DarkTexturelessMaxLuma
+        self.gate3DarkTexturelessMaxGrad = gate3DarkTexturelessMaxGrad
     }
 }
 
@@ -464,7 +480,10 @@ public enum StudioWAFTStereoReliabilityGate {
         return PrecheckDYResult(passed: true, bucketDYP50: p50, bucketDYP90: p90, reason: nil)
     }
 
-    /// Gate 2 (境界飽和) & Gate 3 (MixLaplace 異常高不確実性・スパン不足) を評価する。
+    /// Gate 2 (境界飽和・大負視差リトライ) & Gate 3 (MixLaplace 異常高不確実性・スパン不足) を評価する。
+    /// - Parameter validBucketLuma: 任意の有効バケット輝度配列（`width * height`, 値域 `[0, 255]`）。
+    ///   指定時は暗部・無テクスチャ背景（漆黒宇宙等）を Gate 3 の母数から除外し誤フォールバックを防ぐ
+    ///   （残存有テクスチャ画素が有効マスクの 10% 未満の場合は全画素評価へフォールバックして全黒異常を検知）。
     public static func evaluateOutputs(
         shiftedBucketDisp: [Float],
         disparitySourcePx: [Float],
@@ -472,7 +491,8 @@ public enum StudioWAFTStereoReliabilityGate {
         width: Int,
         height: Int,
         options: StudioWAFTStereoOptions,
-        canRetryWithLargerShift: Bool
+        canRetryWithLargerShift: Bool,
+        validBucketLuma: [Float]? = nil
     ) -> OutputEvaluation {
         let count = width * height
         guard count > 0,
@@ -493,19 +513,30 @@ public enum StudioWAFTStereoReliabilityGate {
 
         let hasMask = (options.cardMask?.count == options.cardMaskWidth * options.cardMaskHeight)
             && options.cardMaskWidth > 0 && options.cardMaskHeight > 0
+        let hasLuma = (validBucketLuma?.count == count)
+        let darkMaxLuma = options.gate3DarkTexturelessMaxLuma
+        let darkMaxGrad = options.gate3DarkTexturelessMaxGrad
+        let retryNearZeroThr = options.retryNearZeroThresholdPx
 
         var totalChecked = 0
         var zeroClipped = 0
+        var nearZeroCount = 0
         var nonFinite = 0
-        var highUnc = 0
+        var allHighUnc = 0
+        var gate3Checked = 0
+        var gate3HighUnc = 0
         var finiteDispSrc: [Float] = []
-        var finiteUncB: [Float] = []
+        var allUncB: [Float] = []
+        var gate3UncB: [Float] = []
         finiteDispSrc.reserveCapacity(count / 4)
-        finiteUncB.reserveCapacity(count / 4)
+        allUncB.reserveCapacity(count / 4)
+        gate3UncB.reserveCapacity(count / 4)
 
         for y in 0..<height {
             let my = hasMask ? min(options.cardMaskHeight - 1, (y * options.cardMaskHeight) / max(1, height)) : 0
             let row = y * width
+            let rowUp = max(0, y - 1) * width
+            let rowDn = min(height - 1, y + 1) * width
             for x in 0..<width {
                 if hasMask, let mask = options.cardMask {
                     let mx = min(options.cardMaskWidth - 1, (x * options.cardMaskWidth) / max(1, width))
@@ -524,18 +555,49 @@ public enum StudioWAFTStereoReliabilityGate {
                 if dB <= 0.5 || dB >= 750.0 {
                     zeroClipped += 1
                 }
-                if Double(uB) > options.mixLapHighUncThresholdPx {
-                    highUnc += 1
+                if dB <= retryNearZeroThr || dB >= 750.0 {
+                    nearZeroCount += 1
                 }
+
+                let isHighUnc = Double(uB) > options.mixLapHighUncThresholdPx
+                if isHighUnc {
+                    allHighUnc += 1
+                }
+
+                var includeInGate3 = true
+                if hasLuma, let lumaArr = validBucketLuma {
+                    let cL = lumaArr[idx]
+                    if cL < darkMaxLuma {
+                        let xm1 = max(0, x - 1)
+                        let xp1 = min(width - 1, x + 1)
+                        let gMax = max(
+                            max(abs(cL - lumaArr[row + xm1]), abs(cL - lumaArr[row + xp1])),
+                            max(abs(cL - lumaArr[rowUp + x]), abs(cL - lumaArr[rowDn + x]))
+                        )
+                        if gMax < darkMaxGrad {
+                            includeInGate3 = false
+                        }
+                    }
+                }
+                if includeInGate3 {
+                    gate3Checked += 1
+                    if isHighUnc {
+                        gate3HighUnc += 1
+                    }
+                }
+
                 // 2x2 疎サンプリングでパーセンタイル計算を高速化
                 if (x & 1) == 0 && (y & 1) == 0 {
                     finiteDispSrc.append(dS)
-                    finiteUncB.append(uB)
+                    allUncB.append(uB)
+                    if includeInGate3 {
+                        gate3UncB.append(uB)
+                    }
                 }
             }
         }
 
-        guard totalChecked >= 64, finiteDispSrc.count >= 16, finiteUncB.count >= 16 else {
+        guard totalChecked >= 64, finiteDispSrc.count >= 16, allUncB.count >= 16 else {
             return OutputEvaluation(
                 isReliable: false,
                 needsShiftRetry: false,
@@ -551,14 +613,26 @@ public enum StudioWAFTStereoReliabilityGate {
         let denom = Double(totalChecked)
         let nfRatio = Double(nonFinite) / denom
         let zcRatio = Double(zeroClipped) / denom
-        let huRatio = Double(highUnc) / denom
+        let nearZeroRatio = Double(nearZeroCount) / denom
+
+        // 有テクスチャ・非暗部領域が有効画素の 10% 以上（かつ 64px 以上）残る場合のみ Gate 3 をその母数で評価（全黒異常は素通りさせない）
+        let useFilteredGate3 = hasLuma && gate3Checked >= max(64, totalChecked / 10) && gate3UncB.count >= 16
+        let huRatio: Double
+        var uncSamplesForMedian: [Float]
+        if useFilteredGate3 {
+            huRatio = Double(gate3HighUnc) / Double(gate3Checked)
+            uncSamplesForMedian = gate3UncB
+        } else {
+            huRatio = Double(allHighUnc) / denom
+            uncSamplesForMedian = allUncB
+        }
 
         finiteDispSrc.sort()
-        finiteUncB.sort()
+        uncSamplesForMedian.sort()
         let p2 = Double(finiteDispSrc[Int(Double(finiteDispSrc.count - 1) * 0.02)])
         let p98 = Double(finiteDispSrc[Int(Double(finiteDispSrc.count - 1) * 0.98)])
         let span = max(0.0, p98 - p2)
-        let uncMed = Double(finiteUncB[finiteUncB.count / 2])
+        let uncMed = Double(uncSamplesForMedian[uncSamplesForMedian.count / 2])
 
         if nfRatio >= options.maxNonFiniteRatio {
             return OutputEvaluation(
@@ -573,10 +647,29 @@ public enum StudioWAFTStereoReliabilityGate {
             )
         }
 
+        // Gate 2:
+        // - 1 回目（canRetry == true）は境界近傍 (<= 2.0px) が 2.5% 以上で敏感に retryShiftBucket へ昇格
+        // - 最終回（canRetry == false）は重度クリップ (<= 0.5px) が maxZeroClippedRatio (10%) 以上で安全フォールバック
+        if canRetryWithLargerShift && (nearZeroRatio >= options.retryNearZeroRatio || zcRatio >= options.maxZeroClippedRatio) {
+            return OutputEvaluation(
+                isReliable: false,
+                needsShiftRetry: true,
+                zeroClippedRatio: max(zcRatio, nearZeroRatio),
+                nonFiniteRatio: nfRatio,
+                mixLapMedianBucketPx: uncMed,
+                mixLapHighUncRatio: huRatio,
+                disparitySpanSourcePx: span,
+                unreliableReason: String(
+                    format: "Negative-disparity boundary saturation (<=%.1fpx: %.1f%%, <=0.5px: %.1f%%)",
+                    retryNearZeroThr, nearZeroRatio * 100.0, zcRatio * 100.0
+                )
+            )
+        }
+
         if zcRatio >= options.maxZeroClippedRatio {
             return OutputEvaluation(
                 isReliable: false,
-                needsShiftRetry: canRetryWithLargerShift,
+                needsShiftRetry: false,
                 zeroClippedRatio: zcRatio,
                 nonFiniteRatio: nfRatio,
                 mixLapMedianBucketPx: uncMed,
@@ -722,7 +815,7 @@ public final class StudioWAFTStereoEngine: @unchecked Sendable {
         let marker = StudioStereoDepthModel.CacheMarker(
             modelId: model.id,
             modelSHA256: model.expectedSHA256,
-            osVersionString: ProcessInfo.processInfo.operatingSystemVersionString,
+            osVersionString: StudioStereoDepthModel.currentOSBuildIdentifier(),
             anePrewarmed: true
         )
         try model.writeCacheMarker(marker, overrideAppSupportBaseURL: overrideAppSupportBaseURL)
@@ -857,7 +950,8 @@ public final class StudioWAFTStereoEngine: @unchecked Sendable {
             width: currentGeom.validWidth,
             height: currentGeom.validHeight,
             options: options,
-            canRetryWithLargerShift: options.retryShiftBucket > options.initialShiftBucket
+            canRetryWithLargerShift: options.retryShiftBucket > options.initialShiftBucket,
+            validBucketLuma: outputs.validLeftLuma
         )
 
         // Gate 2: 境界飽和時はより広いシフト幅 S_B で 1 回のみ自動リトライ
@@ -878,7 +972,8 @@ public final class StudioWAFTStereoEngine: @unchecked Sendable {
                 width: currentGeom.validWidth,
                 height: currentGeom.validHeight,
                 options: options,
-                canRetryWithLargerShift: false
+                canRetryWithLargerShift: false,
+                validBucketLuma: outputs.validLeftLuma
             )
         }
 
@@ -995,7 +1090,8 @@ public final class StudioWAFTStereoEngine: @unchecked Sendable {
         shiftedBucketDisp: [Float],
         disparitySourcePx: [Float],
         uncertaintyBucketPx: [Float],
-        uncertaintySourcePx: [Float]
+        uncertaintySourcePx: [Float],
+        validLeftLuma: [Float]
     ) {
         let lNCHW = geometry.makeZeroPaddedNCHW(rgb: leftRGB, isLeft: true)
         let rNCHW = geometry.makeZeroPaddedNCHW(rgb: rightRGB, isLeft: false)
@@ -1023,7 +1119,30 @@ public final class StudioWAFTStereoEngine: @unchecked Sendable {
 
         let bucketDisp = extractFloats(from: dispArr)
         let bucketInfo = extractFloats(from: infoArr)
-        return geometry.extractValidOutputs(bucketDisp: bucketDisp, bucketDeltaInfo: bucketInfo)
+        let extracted = geometry.extractValidOutputs(bucketDisp: bucketDisp, bucketDeltaInfo: bucketInfo)
+
+        // 有効領域 (validWidth × validHeight) の輝度 (0...255) を抽出し Gate 3 暗部無テクスチャ除外に利用
+        let bw = geometry.bucketWidth
+        let plane = bw * geometry.bucketHeight
+        let vw = geometry.validWidth
+        let vh = geometry.validHeight
+        var validLuma = [Float](repeating: 0, count: vw * vh)
+        for y in 0..<vh {
+            let srcRow = (y + geometry.padTop) * bw + geometry.shiftBucket
+            let dstRow = y * vw
+            for x in 0..<vw {
+                let s = srcRow + x
+                validLuma[dstRow + x] = 0.299 * lNCHW[s] + 0.587 * lNCHW[plane + s] + 0.114 * lNCHW[2 * plane + s]
+            }
+        }
+
+        return (
+            extracted.shiftedBucketDisp,
+            extracted.disparitySourcePx,
+            extracted.uncertaintyBucketPx,
+            extracted.uncertaintySourcePx,
+            validLuma
+        )
     }
 
     private func makeMultiArray(from values: [Float], shape: [NSNumber]) throws -> MLMultiArray {
