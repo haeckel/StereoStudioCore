@@ -1,4 +1,5 @@
 import XCTest
+import Combine
 import CoreGraphics
 import Photos
 @testable import StereoStudioCore
@@ -736,15 +737,16 @@ final class StereoStudioCoreTests: XCTestCase {
     }
 
     func testUpdateBrandConfigAndMetadataSchemaDecoding() throws {
-        let brands: [StudioUpdateBrandConfig] = [.panorStereo, .depthStereo, .splatStereo, .viewStereo]
+        let brands: [StudioUpdateBrandConfig] = [.panorStereo, .depthStereo, .splatStereo, .viewStereo, .twoDToStereo]
         for brand in brands {
             XCTAssertEqual(brand.updateJsonURL.scheme, "https")
+            XCTAssertEqual(brand.updateJsonURL.lastPathComponent, "update-macos27.json")
             XCTAssertEqual(brand.websiteURL.scheme, "https")
             XCTAssertFalse(brand.fallbackVersion.isEmpty)
             XCTAssertTrue(brand.defaultDMGFileName.hasSuffix(".dmg"))
         }
 
-        // minimum_supported_version を含む正規スキーマはデコード成功
+        // minimum_supported_version を含み minimum_macos_version 省略の後方互換スキーマはデコード成功
         let validJSON = """
         {
           "latest_version": "0.3.4",
@@ -757,6 +759,22 @@ final class StereoStudioCoreTests: XCTestCase {
         let decoded = try JSONDecoder().decode(StudioUpdateMetadata.self, from: Data(validJSON.utf8))
         XCTAssertEqual(decoded.latestVersion, "0.3.4")
         XCTAssertEqual(decoded.minimumSupportedVersion, "0.1.0")
+        XCTAssertNil(decoded.minimumMacOSVersion)
+
+        // minimum_macos_version 指定ありのスキーマもデコード成功
+        let withMinOSJSON = """
+        {
+          "latest_version": "0.8.0",
+          "release_date": "2027-01-10",
+          "download_url": "https://viewstereo.p-media.jp/ViewStereo.dmg",
+          "changelog": { "ja": "macOS 27対応", "en": "macOS 27 support" },
+          "minimum_supported_version": "0.1.0",
+          "minimum_macos_version": "27.0"
+        }
+        """
+        let decodedWithMinOS = try JSONDecoder().decode(StudioUpdateMetadata.self, from: Data(withMinOSJSON.utf8))
+        XCTAssertEqual(decodedWithMinOS.latestVersion, "0.8.0")
+        XCTAssertEqual(decodedWithMinOS.minimumMacOSVersion, "27.0")
 
         // minimum_supported_version 欠落時はデコード失敗すること（スキーマ契約の保証）
         let missingMinVersionJSON = """
@@ -1509,7 +1527,7 @@ final class StereoStudioCoreTests: XCTestCase {
         let update = StudioUpdateBrandConfig.twoDToStereo
         XCTAssertEqual(update.appName, "2DtoStereo")
         XCTAssertEqual(update.bundleIdentifier, "jp.p-media.2DtoStereo")
-        XCTAssertEqual(update.updateJsonURL.absoluteString, "https://2dtostereo.p-media.jp/update.json")
+        XCTAssertEqual(update.updateJsonURL.absoluteString, "https://2dtostereo.p-media.jp/update-macos27.json")
         XCTAssertEqual(update.defaultDMGFileName, "2DtoStereo.dmg")
     }
 
@@ -1674,6 +1692,162 @@ final class StereoStudioCoreTests: XCTestCase {
             enHTML.standardizedFileURL
         )
     }
+
+    // MARK: - StudioUpdateManager minimum_macos_version & 404 Silent Tests
+
+    func testUpdateMinimumMacOSVersionTupleParsingAndCompatibility() {
+        // 省略表記の 0 補完正規化
+        let t1 = StudioUpdateManager.parseStrictOSVersionTuple("27")
+        XCTAssertEqual(t1?.major, 27)
+        XCTAssertEqual(t1?.minor, 0)
+        XCTAssertEqual(t1?.patch, 0)
+
+        let t2 = StudioUpdateManager.parseStrictOSVersionTuple(" 27.0 ")
+        XCTAssertEqual(t2?.major, 27)
+        XCTAssertEqual(t2?.minor, 0)
+        XCTAssertEqual(t2?.patch, 0)
+
+        let t3 = StudioUpdateManager.parseStrictOSVersionTuple("27.10.2")
+        XCTAssertEqual(t3?.major, 27)
+        XCTAssertEqual(t3?.minor, 10)
+        XCTAssertEqual(t3?.patch, 2)
+
+        // 数値タプル比較（文字列比較なら "27.2" > "27.10" と誤判定する境界も正確に判定）
+        let os26_9_9 = OperatingSystemVersion(majorVersion: 26, minorVersion: 9, patchVersion: 9)
+        let os27_0_0 = OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0)
+        let os27_2_1 = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 1)
+        let os28_0_0 = OperatingSystemVersion(majorVersion: 28, minorVersion: 0, patchVersion: 0)
+
+        // nil（未指定）は後方互換として通過
+        XCTAssertTrue(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: nil, currentOSVersion: os26_9_9))
+        XCTAssertTrue(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: nil, currentOSVersion: os27_2_1))
+
+        // 正常境界値
+        XCTAssertFalse(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: "27", currentOSVersion: os26_9_9))
+        XCTAssertFalse(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: "27.0", currentOSVersion: os26_9_9))
+        XCTAssertTrue(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: "27", currentOSVersion: os27_0_0))
+        XCTAssertTrue(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: "27.0", currentOSVersion: os27_0_0))
+        XCTAssertTrue(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: "27.0.0", currentOSVersion: os27_0_0))
+        XCTAssertTrue(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: "27.2", currentOSVersion: os27_2_1))
+        XCTAssertTrue(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: "27.2.1", currentOSVersion: os27_2_1))
+        XCTAssertFalse(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: "27.2.2", currentOSVersion: os27_2_1))
+        XCTAssertFalse(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: "27.10.0", currentOSVersion: os27_2_1))
+        XCTAssertFalse(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: "28.0", currentOSVersion: os27_2_1))
+        XCTAssertTrue(StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: "27.9.9", currentOSVersion: os28_0_0))
+
+        // 不正文字列はすべて安全側（更新通知抑止: false）
+        let malformedInputs = [
+            "", "   ", "-1", "-27.0", "27.-1", "27.0.-1",
+            "abc", "v27.0", "27.", ".27", "27..1", "27.0.0.1",
+            "27.0-beta", "２７.０", "27.0a"
+        ]
+        for bad in malformedInputs {
+            XCTAssertNil(StudioUpdateManager.parseStrictOSVersionTuple(bad), "Expected nil for malformed '\(bad)'")
+            XCTAssertFalse(
+                StudioUpdateManager.isMacOSVersionCompatible(minimumMacOSVersion: bad, currentOSVersion: os28_0_0),
+                "Expected false (suppress) for malformed '\(bad)'"
+            )
+        }
+    }
+
+    func testUpdateManagerValidateVersionEnforcesMinimumMacOSVersion() {
+        let manager = StudioUpdateManager(brand: .viewStereo)
+        let os27_2_1 = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 1)
+
+        // 1. OS 要件未達（macOS 28.0 要求）では自動チェック時に更新通知を抑止し latestMetadata も残さない
+        let futureOSMeta = StudioUpdateMetadata(
+            latestVersion: "9.9.9",
+            releaseDate: "2027-12-01",
+            downloadUrl: "https://viewstereo.p-media.jp/ViewStereo.dmg",
+            changelog: ["ja": "将来版", "en": "Future"],
+            minimumSupportedVersion: "0.1.0",
+            minimumMacOSVersion: "28.0"
+        )
+        manager.validateVersion(metadata: futureOSMeta, isUserInitiated: false, currentOSVersion: os27_2_1)
+        XCTAssertFalse(manager.updateAvailable)
+        XCTAssertFalse(manager.isUpToDateAlert)
+        XCTAssertNil(manager.latestMetadata)
+
+        // 手動チェック時も更新通知は抑止し、既存 UI 契約どおり最新扱いアラートで安全終了
+        manager.validateVersion(metadata: futureOSMeta, isUserInitiated: true, currentOSVersion: os27_2_1)
+        XCTAssertFalse(manager.updateAvailable)
+        XCTAssertTrue(manager.isUpToDateAlert)
+        XCTAssertNil(manager.latestMetadata)
+
+        // 2. 不正な minimum_macos_version も安全側で抑止
+        let malformedMeta = StudioUpdateMetadata(
+            latestVersion: "9.9.9",
+            releaseDate: "2027-12-01",
+            downloadUrl: "https://viewstereo.p-media.jp/ViewStereo.dmg",
+            changelog: ["ja": "不正"],
+            minimumSupportedVersion: "0.1.0",
+            minimumMacOSVersion: "invalid-os"
+        )
+        manager.isUpToDateAlert = false
+        manager.validateVersion(metadata: malformedMeta, isUserInitiated: false, currentOSVersion: os27_2_1)
+        XCTAssertFalse(manager.updateAvailable)
+        XCTAssertNil(manager.latestMetadata)
+
+        // 3. OS 要件を満たす（macOS 27.0 要求）場合は正常にアップデート利用可能となる
+        // （xctest ホストバンドルの CFBundleShortVersionString が 27.x になり得るため十分に大きい版を使用）
+        let compatibleMeta = StudioUpdateMetadata(
+            latestVersion: "999.0.0",
+            releaseDate: "2027-12-01",
+            downloadUrl: "https://viewstereo.p-media.jp/ViewStereo.dmg",
+            changelog: ["ja": "対応版", "en": "Compatible"],
+            minimumSupportedVersion: "0.1.0",
+            minimumMacOSVersion: "27.0"
+        )
+        manager.validateVersion(metadata: compatibleMeta, isUserInitiated: false, currentOSVersion: os27_2_1)
+        XCTAssertTrue(manager.updateAvailable)
+        XCTAssertEqual(manager.latestMetadata?.latestVersion, "999.0.0")
+    }
+
+    func testUpdateManagerBackground404IsSilent() {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [Mock404UpdateURLProtocol.self]
+        let session = URLSession(configuration: config)
+        let manager = StudioUpdateManager(brand: .viewStereo, metadataSession: session)
+
+        let exp = expectation(description: "Background 404 update check completes silently")
+        var cancellable: AnyCancellable?
+        cancellable = manager.$isChecking
+            .dropFirst()
+            .filter { !$0 }
+            .sink { _ in
+                exp.fulfill()
+            }
+
+        manager.checkForUpdates(isUserInitiated: false)
+        wait(for: [exp], timeout: 5.0)
+        _ = cancellable
+
+        XCTAssertFalse(manager.isChecking)
+        XCTAssertFalse(manager.updateAvailable)
+        XCTAssertFalse(manager.isUpToDateAlert)
+        XCTAssertNil(manager.errorMessage)
+        XCTAssertNil(manager.latestMetadata)
+    }
+}
+
+private final class Mock404UpdateURLProtocol: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let url = request.url ?? URL(string: "https://viewstereo.p-media.jp/update-macos27.json")!
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: 404,
+            httpVersion: "HTTP/1.1",
+            headerFields: ["Content-Type": "text/html; charset=utf-8"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("<html><body>404 Not Found</body></html>".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }
 
 private final class MockPhotoLibraryBackend: PhotoLibraryDeliveryBackend, @unchecked Sendable {

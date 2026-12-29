@@ -36,7 +36,7 @@ public struct StudioUpdateBrandConfig {
     public static let panorStereo = StudioUpdateBrandConfig(
         appName: "PanorStereo",
         bundleIdentifier: "jp.p-media.PanorStereo",
-        updateJsonURL: URL(string: "https://panorstereo.p-media.jp/update.json")!,
+        updateJsonURL: URL(string: "https://panorstereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://panorstereo.p-media.jp")!,
         fallbackVersion: "0.5.2",
         skippedVersionDefaultsKey: "PanorStereo_SkippedVersion",
@@ -46,7 +46,7 @@ public struct StudioUpdateBrandConfig {
     public static let depthStereo = StudioUpdateBrandConfig(
         appName: "DepthStereo",
         bundleIdentifier: "jp.p-media.DepthStereo",
-        updateJsonURL: URL(string: "https://depthstereo.p-media.jp/update.json")!,
+        updateJsonURL: URL(string: "https://depthstereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://depthstereo.p-media.jp")!,
         fallbackVersion: "0.4.2",
         skippedVersionDefaultsKey: "DepthStereo_SkippedVersion",
@@ -56,7 +56,7 @@ public struct StudioUpdateBrandConfig {
     public static let splatStereo = StudioUpdateBrandConfig(
         appName: "SplatStereo",
         bundleIdentifier: "jp.p-media.SplatStereo",
-        updateJsonURL: URL(string: "https://splatstereo.p-media.jp/update.json")!,
+        updateJsonURL: URL(string: "https://splatstereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://splatstereo.p-media.jp")!,
         fallbackVersion: "2.3.2",
         skippedVersionDefaultsKey: "SplatStereo_SkippedVersion",
@@ -66,7 +66,7 @@ public struct StudioUpdateBrandConfig {
     public static let viewStereo = StudioUpdateBrandConfig(
         appName: "ViewStereo",
         bundleIdentifier: "jp.p-media.ViewStereo",
-        updateJsonURL: URL(string: "https://viewstereo.p-media.jp/update.json")!,
+        updateJsonURL: URL(string: "https://viewstereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://viewstereo.p-media.jp")!,
         fallbackVersion: "0.7.2",
         skippedVersionDefaultsKey: "ViewStereo_SkippedVersion",
@@ -76,7 +76,7 @@ public struct StudioUpdateBrandConfig {
     public static let twoDToStereo = StudioUpdateBrandConfig(
         appName: "2DtoStereo",
         bundleIdentifier: "jp.p-media.2DtoStereo",
-        updateJsonURL: URL(string: "https://2dtostereo.p-media.jp/update.json")!,
+        updateJsonURL: URL(string: "https://2dtostereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://2dtostereo.p-media.jp")!,
         fallbackVersion: "0.2.3",
         skippedVersionDefaultsKey: "2DtoStereo_SkippedVersion",
@@ -106,19 +106,22 @@ public struct StudioUpdateMetadata: Codable {
     public let downloadUrl: String
     public let changelog: [String: String]
     public let minimumSupportedVersion: String
+    public let minimumMacOSVersion: String?
 
     public init(
         latestVersion: String,
         releaseDate: String,
         downloadUrl: String,
         changelog: [String: String],
-        minimumSupportedVersion: String
+        minimumSupportedVersion: String,
+        minimumMacOSVersion: String? = nil
     ) {
         self.latestVersion = latestVersion
         self.releaseDate = releaseDate
         self.downloadUrl = downloadUrl
         self.changelog = changelog
         self.minimumSupportedVersion = minimumSupportedVersion
+        self.minimumMacOSVersion = minimumMacOSVersion
     }
 
     enum CodingKeys: String, CodingKey {
@@ -127,6 +130,7 @@ public struct StudioUpdateMetadata: Codable {
         case downloadUrl = "download_url"
         case changelog
         case minimumSupportedVersion = "minimum_supported_version"
+        case minimumMacOSVersion = "minimum_macos_version"
     }
 }
 
@@ -153,11 +157,16 @@ public final class StudioUpdateManager: NSObject, ObservableObject, URLSessionDo
 
     private var downloadTask: URLSessionDownloadTask?
     private var downloadSession: URLSession?
+    private let metadataSession: URLSession
     private var cancellables = Set<AnyCancellable>()
     private var logger: Logger
 
-    public init(brand: StudioUpdateBrandConfig = .defaultForMainBundle()) {
+    public init(
+        brand: StudioUpdateBrandConfig = .defaultForMainBundle(),
+        metadataSession: URLSession = .shared
+    ) {
         self.brand = brand
+        self.metadataSession = metadataSession
         self.logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? brand.bundleIdentifier, category: "UpdateManager")
         super.init()
     }
@@ -199,7 +208,7 @@ public final class StudioUpdateManager: NSObject, ObservableObject, URLSessionDo
         request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         request.timeoutInterval = 10.0
 
-        URLSession.shared.dataTaskPublisher(for: request)
+        metadataSession.dataTaskPublisher(for: request)
             .map { $0.data }
             .decode(type: StudioUpdateMetadata.self, decoder: JSONDecoder())
             .receive(on: DispatchQueue.main)
@@ -217,13 +226,16 @@ public final class StudioUpdateManager: NSObject, ObservableObject, URLSessionDo
                 }
             }, receiveValue: { metadata in
                 self.logger.info("checkForUpdates: Received metadata. latestVersion=\(metadata.latestVersion)")
-                self.latestMetadata = metadata
                 self.validateVersion(metadata: metadata, isUserInitiated: isUserInitiated)
             })
             .store(in: &cancellables)
     }
 
-    private func validateVersion(metadata: StudioUpdateMetadata, isUserInitiated: Bool) {
+    internal func validateVersion(
+        metadata: StudioUpdateMetadata,
+        isUserInitiated: Bool,
+        currentOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) {
         let current = currentVersion
         let latest = metadata.latestVersion
         let skippedVersion = UserDefaults.standard.string(forKey: brand.skippedVersionDefaultsKey) ?? ""
@@ -232,7 +244,24 @@ public final class StudioUpdateManager: NSObject, ObservableObject, URLSessionDo
         logger.info("  - currentVersion (Bundle.main): \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "nil")")
         logger.info("  - currentVersion (Fallback used): \(current)")
         logger.info("  - latestVersion (Server): \(latest)")
+        logger.info("  - minimumMacOSVersion (Server): \(metadata.minimumMacOSVersion ?? "nil")")
         logger.info("  - skippedVersion (UserDefaults): \(skippedVersion)")
+
+        // OS バージョン要件チェック（未指定 nil は後方互換通過、非対応・不正文字列は安全側で更新通知を抑止）
+        guard Self.isMacOSVersionCompatible(
+            minimumMacOSVersion: metadata.minimumMacOSVersion,
+            currentOSVersion: currentOSVersion
+        ) else {
+            logger.info("validateVersion: Suppressed because current macOS does not satisfy minimum_macos_version.")
+            self.latestMetadata = nil
+            self.updateAvailable = false
+            if isUserInitiated {
+                self.isUpToDateAlert = true
+            }
+            return
+        }
+
+        self.latestMetadata = metadata
 
         // 自動チェック時のみスキップ判定を適用（手動チェック時はスキップをバイパスして通知）
         if !isUserInitiated && latest == skippedVersion {
@@ -251,6 +280,52 @@ public final class StudioUpdateManager: NSObject, ObservableObject, URLSessionDo
                 self.isUpToDateAlert = true
             }
         }
+    }
+
+    /// OS バージョン文字列（例: `"27"`, `"27.0"`, `"27.2.1"`）を厳密に数値タプル `(major, minor, patch)` へ正規化する。
+    /// 省略された minor / patch は `0` 補完し、空文字・負数・非 ASCII 数字・不正セグメント・4 セグメント超は `nil` を返す。
+    public static func parseStrictOSVersionTuple(_ raw: String) -> (major: Int, minor: Int, patch: Int)? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...3).contains(parts.count) else { return nil }
+
+        var nums: [Int] = []
+        nums.reserveCapacity(3)
+        for part in parts {
+            guard !part.isEmpty,
+                  part.allSatisfy({ $0.isASCII && $0.isNumber }),
+                  let value = Int(part),
+                  value >= 0 else {
+                return nil
+            }
+            nums.append(value)
+        }
+        while nums.count < 3 {
+            nums.append(0)
+        }
+        return (nums[0], nums[1], nums[2])
+    }
+
+    /// 現在の macOS バージョンが `minimum_macos_version` 要件を満たすか数値タプル比較で判定する。
+    /// - `nil`（未指定）: 後方互換として制約なし（`true`）
+    /// - 不正文字列（空文字・負数・非数値等）: 安全側（更新通知抑止：`false`）
+    public static func isMacOSVersionCompatible(
+        minimumMacOSVersion: String?,
+        currentOSVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion
+    ) -> Bool {
+        guard let rawMinimum = minimumMacOSVersion else {
+            return true
+        }
+        guard let required = parseStrictOSVersionTuple(rawMinimum) else {
+            return false
+        }
+        let current = (
+            currentOSVersion.majorVersion,
+            currentOSVersion.minorVersion,
+            currentOSVersion.patchVersion
+        )
+        return current >= required
     }
 
     /// Semver（例: "0.2.0", "v0.10.1"）を数値比較する

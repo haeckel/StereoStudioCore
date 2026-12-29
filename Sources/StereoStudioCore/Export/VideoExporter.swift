@@ -109,17 +109,9 @@ public class VideoExporter: ObservableObject {
                 ]
 
                 if projectionMode == .equirectangular360 {
-                    if #available(macOS 26.0, *) {
-                        multiviewCompressionProperties[kVTCompressionPropertyKey_ProjectionKind as String] = kVTProjectionKind_Equirectangular
-                    } else if #available(macOS 15.0, *) {
-                        multiviewCompressionProperties[kVTCompressionPropertyKey_ProjectionKind as String] = "Equirectangular"
-                    }
+                    multiviewCompressionProperties[kVTCompressionPropertyKey_ProjectionKind as String] = kVTProjectionKind_Equirectangular
                 } else if projectionMode == .equirectangular180 {
-                    if #available(macOS 26.0, *) {
-                        multiviewCompressionProperties[kVTCompressionPropertyKey_ProjectionKind as String] = kVTProjectionKind_HalfEquirectangular
-                    } else if #available(macOS 15.0, *) {
-                        multiviewCompressionProperties[kVTCompressionPropertyKey_ProjectionKind as String] = "HalfEquirectangular"
-                    }
+                    multiviewCompressionProperties[kVTCompressionPropertyKey_ProjectionKind as String] = kVTProjectionKind_HalfEquirectangular
                 }
 
                 let videoSettings: [String: Any] = [

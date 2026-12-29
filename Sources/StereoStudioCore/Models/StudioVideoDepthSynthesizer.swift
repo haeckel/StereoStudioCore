@@ -216,9 +216,9 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
         return (model, resolved.engine, resolved.isFallback)
     }
 
-    /// Depth Pro 2 動画セッション用の MLState を新規生成（macOS 15+）
+    /// Depth Pro 2 動画セッション用の MLState を新規生成
     public func makeVideoInferenceState(for model: MLModel, engine: StudioDepthEngine) -> AnyObject? {
-        if #available(macOS 15.0, *), engine.isDepthPro2Engine {
+        if engine.isDepthPro2Engine {
             return model.makeState()
         }
         return nil
@@ -350,13 +350,8 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
             "frame": MLFeatureValue(multiArray: frameArray)
         ])
 
-        let prediction: MLFeatureProvider
-        if #available(macOS 15.0, *) {
-            let state = (externalState as? MLState) ?? model.makeState()
-            prediction = try model.prediction(from: inputProvider, using: state)
-        } else {
-            prediction = try model.prediction(from: inputProvider)
-        }
+        let state = (externalState as? MLState) ?? model.makeState()
+        let prediction = try model.prediction(from: inputProvider, using: state)
 
         var extracted: (values: [Float], width: Int, height: Int)?
         if prediction.featureNames.contains("inverse_depth"),
