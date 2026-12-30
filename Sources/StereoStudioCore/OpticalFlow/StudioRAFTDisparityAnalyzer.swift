@@ -117,6 +117,142 @@ public struct StudioRAFTDisparityAnalysis: Sendable, Equatable {
 ///   ※スワップ時に物理右眼起点の逆フロー `R→L` を用いることで、主視点 RGB（物理右眼）との 1px 座標一致と符号反転を同時に保証。
 public enum StudioRAFTDisparityAnalyzer {
 
+    /// WAFT-Stereo 1 パス推定結果＋MixLaplace 不確実性マスクから密視差レンジ解析を実行する。
+    /// - Note: WAFT 規約 `d_LR = x_L - x_R` を `u_LR = -d_LR` へ変換し、MixLaplace 不確実性スケールが
+    ///   大きい無テクスチャ領域（空等）を信頼度マスクで自動除外する。
+    public static func analyze(
+        waft: StudioWAFTStereoResult,
+        cardMask: [UInt8]? = nil,
+        cardMaskWidth: Int? = nil,
+        cardMaskHeight: Int? = nil,
+        isSwapped: Bool = false,
+        shiftDeltaX: Double = 0.0,
+        maxUncertaintyBucketPx: Float = 4.0,
+        options: StudioRAFTDisparityOptions = .init()
+    ) -> StudioRAFTDisparityAnalysis {
+        let fw = waft.width
+        let fh = waft.height
+        let srcW = max(1, waft.sourceWidth)
+        let srcH = max(1, waft.sourceHeight)
+        let n = fw * fh
+        guard waft.isReliable, fw >= 8, fh >= 8,
+              waft.disparitySourcePx.count == n,
+              waft.uncertaintyBucketPx.count == n else {
+            return makeEmpty(fw: fw, fh: fh, srcW: srcW, srcH: srcH, isSwapped: isSwapped, shiftDeltaX: shiftDeltaX)
+        }
+
+        let tauFB = Float(max(1.5, 0.002 * Double(srcW)))
+        var forwardX = [Float](repeating: .nan, count: n)
+        let forwardY = [Float](repeating: 0, count: n)
+        var fbErr = [Float](repeating: 1e4, count: n)
+
+        for i in 0..<n {
+            let d = waft.disparitySourcePx[i]
+            let uB = waft.uncertaintyBucketPx[i]
+            if d.isFinite && uB.isFinite {
+                forwardX[i] = -d
+                // バケット不確実性が maxUncertaintyBucketPx を超える画素は tauFB 超の誤差を付与して除外
+                fbErr[i] = (uB <= maxUncertaintyBucketPx) ? (uB / max(1e-3, maxUncertaintyBucketPx)) * tauFB * 0.9 : (tauFB * 4.0 + uB)
+            }
+        }
+
+        let syntheticFlow = StudioRAFTFlowResult(
+            flowWidth: fw,
+            flowHeight: fh,
+            sourceWidth: srcW,
+            sourceHeight: srcH,
+            geometry: StudioRAFTResamplingGeometry(sourceWidth: srcW, sourceHeight: srcH, bucketWidth: fw, bucketHeight: fh),
+            forwardX: forwardX,
+            forwardY: forwardY,
+            backwardX: nil,
+            backwardY: nil,
+            fbConsistencyError: fbErr,
+            usedMetalCorrelation: false,
+            elapsedMs: waft.elapsedMs
+        )
+
+        return analyze(
+            flow: syntheticFlow,
+            cardMask: cardMask,
+            cardMaskWidth: cardMaskWidth,
+            cardMaskHeight: cardMaskHeight,
+            isSwapped: isSwapped,
+            shiftDeltaX: shiftDeltaX,
+            options: options
+        )
+    }
+
+    /// WAFT-Stereo 2 パス LRC 推定結果＋MixLaplace 不確実性マスクから密視差レンジ解析を実行する。
+    /// - Note: スワップ時も物理右眼起点 `d_RL` を主フローとして厳密に評価できる。
+    public static func analyze(
+        waftBidirectional waft: StudioWAFTStereoBidirectionalResult,
+        cardMask: [UInt8]? = nil,
+        cardMaskWidth: Int? = nil,
+        cardMaskHeight: Int? = nil,
+        isSwapped: Bool = false,
+        shiftDeltaX: Double = 0.0,
+        maxUncertaintyBucketPx: Float = 4.0,
+        options: StudioRAFTDisparityOptions = .init()
+    ) -> StudioRAFTDisparityAnalysis {
+        let fw = waft.width
+        let fh = waft.height
+        let srcW = max(1, waft.sourceWidth)
+        let srcH = max(1, waft.sourceHeight)
+        let n = fw * fh
+        guard waft.isReliable, fw >= 8, fh >= 8,
+              waft.left.disparitySourcePx.count == n,
+              waft.rightDisparitySourcePx.count == n,
+              waft.left.uncertaintyBucketPx.count == n,
+              waft.lrcErrorLeftSourcePx.count == n else {
+            return makeEmpty(fw: fw, fh: fh, srcW: srcW, srcH: srcH, isSwapped: isSwapped, shiftDeltaX: shiftDeltaX)
+        }
+
+        let tauFB = Float(max(1.5, 0.002 * Double(srcW)))
+        var forwardX = [Float](repeating: .nan, count: n)
+        let forwardY = [Float](repeating: 0, count: n)
+        var backwardX = [Float](repeating: .nan, count: n)
+        let backwardY = [Float](repeating: 0, count: n)
+        var fbErr = [Float](repeating: 1e4, count: n)
+
+        for i in 0..<n {
+            let dL = waft.left.disparitySourcePx[i]
+            let dR = waft.rightDisparitySourcePx[i]
+            let uB = waft.left.uncertaintyBucketPx[i]
+            let lrc = waft.lrcErrorLeftSourcePx[i]
+            if dL.isFinite { forwardX[i] = -dL }
+            if dR.isFinite { backwardX[i] = dR }
+            if dL.isFinite && uB.isFinite && lrc.isFinite {
+                let uncPenalty = (uB <= maxUncertaintyBucketPx) ? 0.0 : (tauFB * 4.0 + uB)
+                fbErr[i] = max(lrc, uncPenalty)
+            }
+        }
+
+        let syntheticFlow = StudioRAFTFlowResult(
+            flowWidth: fw,
+            flowHeight: fh,
+            sourceWidth: srcW,
+            sourceHeight: srcH,
+            geometry: StudioRAFTResamplingGeometry(sourceWidth: srcW, sourceHeight: srcH, bucketWidth: fw, bucketHeight: fh),
+            forwardX: forwardX,
+            forwardY: forwardY,
+            backwardX: backwardX,
+            backwardY: backwardY,
+            fbConsistencyError: fbErr,
+            usedMetalCorrelation: false,
+            elapsedMs: waft.elapsedMs
+        )
+
+        return analyze(
+            flow: syntheticFlow,
+            cardMask: cardMask,
+            cardMaskWidth: cardMaskWidth,
+            cardMaskHeight: cardMaskHeight,
+            isSwapped: isSwapped,
+            shiftDeltaX: shiftDeltaX,
+            options: options
+        )
+    }
+
     public static func analyze(
         flow: StudioRAFTFlowResult,
         cardMask: [UInt8]? = nil,

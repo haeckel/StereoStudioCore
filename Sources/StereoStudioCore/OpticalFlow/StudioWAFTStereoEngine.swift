@@ -374,6 +374,180 @@ public struct StudioWAFTStereoResult: Sendable {
     }
 }
 
+/// WAFT-Stereo 左右反転 2 パス LRC 推定結果（Re-baselining / 多視点合成 / 密視差解析の共通基盤）
+public struct StudioWAFTStereoBidirectionalResult: Sendable {
+    public let width: Int
+    public let height: Int
+    public let sourceWidth: Int
+    public let sourceHeight: Int
+    /// Pass 1（左眼基準 `L→R`）の結果
+    public let left: StudioWAFTStereoResult
+    /// Pass 2（右眼基準 `R→L`、反転復元済み）の視差マップ（`d_RL(x_R, y) = x_L - x_R`、大きいほど手前）
+    public let rightDisparitySourcePx: [Float]
+    /// Pass 2（右眼基準、反転復元済み）の MixLaplace 不確実性（バケット px）
+    public let rightUncertaintyBucketPx: [Float]
+    /// Pass 2（右眼基準、反転復元済み）の MixLaplace 不確実性（元画像 px）
+    public let rightUncertaintySourcePx: [Float]
+    /// 左眼座標系の LRC 一貫性誤差（元画像 px、画面外は `1e4`）
+    public let lrcErrorLeftSourcePx: [Float]
+    /// 右眼座標系の LRC 一貫性誤差（元画像 px、画面外は `1e4`）
+    public let lrcErrorRightSourcePx: [Float]
+    /// 左眼・右眼ともに信頼性ゲートを通過したか
+    public let isReliable: Bool
+    /// LRC 誤差が許容範囲内の画素比率
+    public let lrcInlierRatio: Double
+    public let elapsedMs: Double
+
+    public init(
+        width: Int,
+        height: Int,
+        sourceWidth: Int,
+        sourceHeight: Int,
+        left: StudioWAFTStereoResult,
+        rightDisparitySourcePx: [Float],
+        rightUncertaintyBucketPx: [Float],
+        rightUncertaintySourcePx: [Float],
+        lrcErrorLeftSourcePx: [Float],
+        lrcErrorRightSourcePx: [Float],
+        isReliable: Bool,
+        lrcInlierRatio: Double,
+        elapsedMs: Double
+    ) {
+        self.width = width
+        self.height = height
+        self.sourceWidth = sourceWidth
+        self.sourceHeight = sourceHeight
+        self.left = left
+        self.rightDisparitySourcePx = rightDisparitySourcePx
+        self.rightUncertaintyBucketPx = rightUncertaintyBucketPx
+        self.rightUncertaintySourcePx = rightUncertaintySourcePx
+        self.lrcErrorLeftSourcePx = lrcErrorLeftSourcePx
+        self.lrcErrorRightSourcePx = lrcErrorRightSourcePx
+        self.isReliable = isReliable
+        self.lrcInlierRatio = lrcInlierRatio
+        self.elapsedMs = elapsedMs
+    }
+}
+
+/// WAFT-Stereo 2 パス LRC 用の決定論的幾何ヘルパー
+public enum StudioWAFTStereoLRC {
+    /// RGB8 バッファ (`width * height * 3`) を水平反転する
+    public static func flipHorizontalRGB(_ rgb: [UInt8], width: Int, height: Int) -> [UInt8] {
+        guard width > 0, height > 0, rgb.count == width * height * 3 else { return rgb }
+        var out = [UInt8](repeating: 0, count: rgb.count)
+        for y in 0..<height {
+            let rowOff = y * width * 3
+            for x in 0..<width {
+                let src = rowOff + (width - 1 - x) * 3
+                let dst = rowOff + x * 3
+                out[dst] = rgb[src]
+                out[dst + 1] = rgb[src + 1]
+                out[dst + 2] = rgb[src + 2]
+            }
+        }
+        return out
+    }
+
+    /// 1 チャンネル Float バッファ (`width * height`) を水平反転する
+    public static func flipHorizontalFloat(_ values: [Float], width: Int, height: Int) -> [Float] {
+        guard width > 0, height > 0, values.count == width * height else { return values }
+        var out = [Float](repeating: 0, count: values.count)
+        for y in 0..<height {
+            let rowOff = y * width
+            for x in 0..<width {
+                out[rowOff + x] = values[rowOff + (width - 1 - x)]
+            }
+        }
+        return out
+    }
+
+    /// 1 チャンネル UInt8 マスク (`width * height`) を水平反転する
+    public static func flipHorizontalMask(_ mask: [UInt8], width: Int, height: Int) -> [UInt8] {
+        guard width > 0, height > 0, mask.count == width * height else { return mask }
+        var out = [UInt8](repeating: 0, count: mask.count)
+        for y in 0..<height {
+            let rowOff = y * width
+            for x in 0..<width {
+                out[rowOff + x] = mask[rowOff + (width - 1 - x)]
+            }
+        }
+        return out
+    }
+
+    /// 左眼視差 `d_LR = x_L - x_R` と右眼視差 `d_RL = x_L - x_R` から
+    /// 双方向 LRC 一貫性誤差（元画像 px）とインライア率を算出する。
+    public static func computeConsistencyErrors(
+        dispL: [Float],
+        dispR: [Float],
+        width: Int,
+        height: Int,
+        sourceWidth: Int
+    ) -> (errorL: [Float], errorR: [Float], inlierRatio: Double) {
+        let n = width * height
+        guard width >= 2, height >= 2, dispL.count == n, dispR.count == n else {
+            return ([Float](repeating: 1e4, count: max(0, n)),
+                    [Float](repeating: 1e4, count: max(0, n)),
+                    0.0)
+        }
+
+        let scaleX = Float(width) / Float(max(1, sourceWidth))
+        let maxX = Float(width - 1)
+        let tauLRC = Float(max(2.0, 0.004 * Double(sourceWidth)))
+
+        var errL = [Float](repeating: 1e4, count: n)
+        var errR = [Float](repeating: 1e4, count: n)
+        var inlierCount = 0
+
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width {
+                let idx = row + x
+
+                // Left -> Right: x_R = x_L - d_LR * scaleX
+                let dL = dispL[idx]
+                if dL.isFinite {
+                    let xr = Float(x) - dL * scaleX
+                    if xr >= 0 && xr <= maxX {
+                        let x0 = Int(floor(xr))
+                        let x1 = min(width - 1, x0 + 1)
+                        let frac = xr - Float(x0)
+                        let dr0 = dispR[row + x0]
+                        let dr1 = dispR[row + x1]
+                        if dr0.isFinite && dr1.isFinite {
+                            let drSample = dr0 + (dr1 - dr0) * frac
+                            let e = abs(dL - drSample)
+                            errL[idx] = e
+                            if e <= tauLRC {
+                                inlierCount += 1
+                            }
+                        }
+                    }
+                }
+
+                // Right -> Left: x_L = x_R + d_RL * scaleX
+                let dR = dispR[idx]
+                if dR.isFinite {
+                    let xl = Float(x) + dR * scaleX
+                    if xl >= 0 && xl <= maxX {
+                        let x0 = Int(floor(xl))
+                        let x1 = min(width - 1, x0 + 1)
+                        let frac = xl - Float(x0)
+                        let dl0 = dispL[row + x0]
+                        let dl1 = dispL[row + x1]
+                        if dl0.isFinite && dl1.isFinite {
+                            let dlSample = dl0 + (dl1 - dl0) * frac
+                            errR[idx] = abs(dR - dlSample)
+                        }
+                    }
+                }
+            }
+        }
+
+        let ratio = Double(inlierCount) / Double(max(1, n))
+        return (errL, errR, ratio)
+    }
+}
+
 public enum StudioWAFTStereoError: Error, LocalizedError, Equatable, Sendable {
     case invalidInputDimensions(width: Int, height: Int)
     case invalidRGBBufferSize(expected: Int, actual: Int)
@@ -1003,6 +1177,144 @@ public final class StudioWAFTStereoEngine: @unchecked Sendable {
             uncertaintySourcePx: outputs.uncertaintySourcePx,
             isReliable: eval.isReliable,
             diagnostics: diag,
+            elapsedMs: elapsedMs
+        )
+    }
+
+    /// 整準済み左右 RGB8 ペアから左右反転 2 パス LRC 視差マップと不確実性マップを推定する。
+    /// - Note: `isSwapped == true`（擬立体スワップ済み）の場合は、呼び出し側で表示左眼＝`leftRGB`・表示右眼＝`rightRGB` として渡すこと。
+    public func estimateBidirectionalDisparity(
+        leftRGB: [UInt8],
+        rightRGB: [UInt8],
+        width: Int,
+        height: Int,
+        model: StudioStereoDepthModel = .waftStereoDAv2S640FP16,
+        preferredAppFolder: String = StudioModelLocator.sharedModelsFolderName,
+        overrideAppSupportBaseURL: URL? = nil,
+        overrideModelBundleURL: URL? = nil,
+        options: StudioWAFTStereoOptions = .init()
+    ) throws -> StudioWAFTStereoBidirectionalResult {
+        let tStart = CFAbsoluteTimeGetCurrent()
+
+        // Pass 1 (L -> R): Pass 2 でモデルを再利用するため一旦解放を遅延
+        var pass1Options = options
+        pass1Options.releaseAfterInference = false
+        let leftRes = try estimateDisparity(
+            leftRGB: leftRGB,
+            rightRGB: rightRGB,
+            width: width,
+            height: height,
+            model: model,
+            preferredAppFolder: preferredAppFolder,
+            overrideAppSupportBaseURL: overrideAppSupportBaseURL,
+            overrideModelBundleURL: overrideModelBundleURL,
+            options: pass1Options
+        )
+
+        defer {
+            if options.releaseAfterInference {
+                releaseCachedModels()
+            }
+        }
+
+        guard leftRes.isReliable, !leftRes.disparitySourcePx.isEmpty else {
+            let n = leftRes.width * leftRes.height
+            return StudioWAFTStereoBidirectionalResult(
+                width: leftRes.width,
+                height: leftRes.height,
+                sourceWidth: width,
+                sourceHeight: height,
+                left: leftRes,
+                rightDisparitySourcePx: [Float](repeating: 0, count: n),
+                rightUncertaintyBucketPx: [Float](repeating: 100, count: n),
+                rightUncertaintySourcePx: [Float](repeating: 100, count: n),
+                lrcErrorLeftSourcePx: [Float](repeating: 1e4, count: n),
+                lrcErrorRightSourcePx: [Float](repeating: 1e4, count: n),
+                isReliable: false,
+                lrcInlierRatio: 0.0,
+                elapsedMs: (CFAbsoluteTimeGetCurrent() - tStart) * 1000.0
+            )
+        }
+
+        // Pass 2 (R -> L via horizontal flip + swap): Pass 1 と同一シフト幅で解像度を厳密一致させる
+        let flippedR = StudioWAFTStereoLRC.flipHorizontalRGB(rightRGB, width: width, height: height)
+        let flippedL = StudioWAFTStereoLRC.flipHorizontalRGB(leftRGB, width: width, height: height)
+        var pass2Options = options
+        pass2Options.releaseAfterInference = false
+        pass2Options.initialShiftBucket = leftRes.geometry.shiftBucket
+        pass2Options.retryShiftBucket = leftRes.geometry.shiftBucket
+        pass2Options.existingRAFTFlowForDYGuard = nil
+        if let mask = options.cardMask, options.cardMaskWidth > 0, options.cardMaskHeight > 0 {
+            pass2Options.cardMask = StudioWAFTStereoLRC.flipHorizontalMask(
+                mask,
+                width: options.cardMaskWidth,
+                height: options.cardMaskHeight
+            )
+        }
+
+        let rightFlippedRes = try estimateDisparity(
+            leftRGB: flippedR,
+            rightRGB: flippedL,
+            width: width,
+            height: height,
+            model: model,
+            preferredAppFolder: preferredAppFolder,
+            overrideAppSupportBaseURL: overrideAppSupportBaseURL,
+            overrideModelBundleURL: overrideModelBundleURL,
+            options: pass2Options
+        )
+
+        let w = leftRes.width
+        let h = leftRes.height
+        guard rightFlippedRes.width == w,
+              rightFlippedRes.height == h,
+              rightFlippedRes.disparitySourcePx.count == w * h else {
+            let n = w * h
+            return StudioWAFTStereoBidirectionalResult(
+                width: w,
+                height: h,
+                sourceWidth: width,
+                sourceHeight: height,
+                left: leftRes,
+                rightDisparitySourcePx: [Float](repeating: 0, count: n),
+                rightUncertaintyBucketPx: [Float](repeating: 100, count: n),
+                rightUncertaintySourcePx: [Float](repeating: 100, count: n),
+                lrcErrorLeftSourcePx: [Float](repeating: 1e4, count: n),
+                lrcErrorRightSourcePx: [Float](repeating: 1e4, count: n),
+                isReliable: false,
+                lrcInlierRatio: 0.0,
+                elapsedMs: (CFAbsoluteTimeGetCurrent() - tStart) * 1000.0
+            )
+        }
+
+        let rightDisp = StudioWAFTStereoLRC.flipHorizontalFloat(rightFlippedRes.disparitySourcePx, width: w, height: h)
+        let rightUncBucket = StudioWAFTStereoLRC.flipHorizontalFloat(rightFlippedRes.uncertaintyBucketPx, width: w, height: h)
+        let rightUncSource = StudioWAFTStereoLRC.flipHorizontalFloat(rightFlippedRes.uncertaintySourcePx, width: w, height: h)
+
+        let lrc = StudioWAFTStereoLRC.computeConsistencyErrors(
+            dispL: leftRes.disparitySourcePx,
+            dispR: rightDisp,
+            width: w,
+            height: h,
+            sourceWidth: width
+        )
+
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - tStart) * 1000.0
+        let bothReliable = leftRes.isReliable && rightFlippedRes.isReliable && lrc.inlierRatio >= 0.10
+
+        return StudioWAFTStereoBidirectionalResult(
+            width: w,
+            height: h,
+            sourceWidth: width,
+            sourceHeight: height,
+            left: leftRes,
+            rightDisparitySourcePx: rightDisp,
+            rightUncertaintyBucketPx: rightUncBucket,
+            rightUncertaintySourcePx: rightUncSource,
+            lrcErrorLeftSourcePx: lrc.errorL,
+            lrcErrorRightSourcePx: lrc.errorR,
+            isReliable: bothReliable,
+            lrcInlierRatio: lrc.inlierRatio,
             elapsedMs: elapsedMs
         )
     }

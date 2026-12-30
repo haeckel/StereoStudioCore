@@ -65,6 +65,18 @@ public struct StudioRAFTRebaselinerResult: Sendable {
     public let elapsedMs: Double
 }
 
+/// 任意仮想視点（`t ∈ [0, 1]` 内挿または微小外挿）の 1 枚合成結果
+public struct StudioRAFTNovelViewResult: Sendable {
+    public let rgb: [UInt8]
+    public let width: Int
+    public let height: Int
+    public let appliedT: Double
+    public let wasBypassed: Bool
+    public let bypassReason: String?
+    public let usedMetal: Bool
+    public let elapsedMs: Double
+}
+
 // MARK: - Clean-Room Metal 3-Pass Stereo Re-baseliner
 
 /// 実写ステレオの双方向 RAFT フローを用いて、ステレオウィンドウ面（視差 `u = 0`）を 1 ピクセルも動かさずに
@@ -384,6 +396,146 @@ public enum StudioRAFTRebaseliner {
         )
     }
 
+    /// WAFT-Stereo 2 パス LRC 推定結果から、指定解像度 `(width, height)` および `Δtx` オフセットに整合した
+    /// 水平視差フィールド `(uLR, uRL, fbL, fbR)` を構築する。
+    /// - Note: WAFT-Stereo 規約 `d = x_L - x_R` を `u_LR = -d_LR`, `u_RL = +d_RL` へ変換し、
+    ///   LRC 一貫性誤差と MixLaplace 不確実性スケールを統合して信頼度マップ `fbL` / `fbR` を構成する。
+    public static func prepareField(
+        waftBidirectional waft: StudioWAFTStereoBidirectionalResult,
+        width: Int,
+        height: Int,
+        isSwapped: Bool = false,
+        shiftDeltaX: Double = 0.0,
+        cardMask: [UInt8]? = nil,
+        options: StudioRAFTRebaselinerOptions = .init()
+    ) -> StudioRAFTRebaselineField {
+        let fw = waft.width
+        let fh = waft.height
+        let srcW = max(1, waft.sourceWidth)
+        let nFlow = fw * fh
+        let nOut = max(0, width * height)
+
+        guard width >= 16, height >= 16, fw >= 8, fh >= 8,
+              waft.isReliable,
+              waft.left.disparitySourcePx.count == nFlow,
+              waft.rightDisparitySourcePx.count == nFlow,
+              waft.lrcInlierRatio >= options.minInlierRatio else {
+            return StudioRAFTRebaselineField(
+                width: width, height: height,
+                uLR: [Float](repeating: 0, count: nOut),
+                uRL: [Float](repeating: 0, count: nOut),
+                fbL: [Float](repeating: 100, count: nOut),
+                fbR: [Float](repeating: 100, count: nOut),
+                inlierRatio: waft.lrcInlierRatio,
+                isReliable: false,
+                isSwapped: isSwapped,
+                shiftDeltaX: shiftDeltaX
+            )
+        }
+
+        // u_LR = x_R - x_L = -d_LR, u_RL = x_L - x_R = +d_RL
+        var rawULR = [Float](repeating: 0, count: nFlow)
+        var rawURL = [Float](repeating: 0, count: nFlow)
+        var fbLFlow = [Float](repeating: 100, count: nFlow)
+        var fbRFlow = [Float](repeating: 100, count: nFlow)
+
+        let dispL = waft.left.disparitySourcePx
+        let dispR = waft.rightDisparitySourcePx
+        let uncL = waft.left.uncertaintySourcePx
+        let uncR = waft.rightUncertaintySourcePx
+        let lrcL = waft.lrcErrorLeftSourcePx
+        let lrcR = waft.lrcErrorRightSourcePx
+
+        for i in 0..<nFlow {
+            let dL = dispL[i]
+            let dR = dispR[i]
+            rawULR[i] = dL.isFinite ? -dL : .nan
+            rawURL[i] = dR.isFinite ? dR : .nan
+
+            let eL = (i < lrcL.count && lrcL[i].isFinite) ? lrcL[i] : 100.0
+            let uL = (i < uncL.count && uncL[i].isFinite) ? uncL[i] : 10.0
+            fbLFlow[i] = min(100.0, hypot(eL, uL))
+
+            let eR = (i < lrcR.count && lrcR[i].isFinite) ? lrcR[i] : 100.0
+            let uR = (i < uncR.count && uncR[i].isFinite) ? uncR[i] : 10.0
+            fbRFlow[i] = min(100.0, hypot(eR, uR))
+        }
+
+        let tauFB = Float(max(2.0, 0.004 * Double(srcW)))
+        let depthSign: Float = isSwapped ? 1.0 : -1.0
+        let cleanULR = sanitizeHorizontalFlow(
+            rawU: rawULR, fbErr: fbLFlow, tauFB: tauFB * 1.5,
+            width: fw, height: fh, preferLargerValue: (depthSign < 0)
+        )
+        let cleanURL = sanitizeHorizontalFlow(
+            rawU: rawURL, fbErr: fbRFlow, tauFB: tauFB * 1.5,
+            width: fw, height: fh, preferLargerValue: (depthSign > 0)
+        )
+
+        let scalePx = Float(width) / Float(srcW)
+        let dtxOut = Float(shiftDeltaX) * scalePx
+        let halfShiftFlowX = Float(0.5 * shiftDeltaX) * Float(fw) / Float(srcW)
+
+        var outULR = [Float](repeating: 0, count: nOut)
+        var outURL = [Float](repeating: 0, count: nOut)
+        var outFBL = [Float](repeating: 0, count: nOut)
+        var outFBR = [Float](repeating: 0, count: nOut)
+
+        let stepX = Float(fw) / Float(width)
+        let stepY = Float(fh) / Float(height)
+        let maxFX = Float(fw - 1)
+        let maxFY = Float(fh - 1)
+
+        @inline(__always)
+        func sampleBilinear(_ arr: [Float], _ fx: Float, _ fy: Float) -> Float {
+            let cx = min(maxFX, max(0, fx))
+            let cy = min(maxFY, max(0, fy))
+            let x0 = Int(floor(cx))
+            let y0 = Int(floor(cy))
+            let x1 = min(fw - 1, x0 + 1)
+            let y1 = min(fh - 1, y0 + 1)
+            let wx = cx - Float(x0)
+            let wy = cy - Float(y0)
+            let r0 = y0 * fw
+            let r1 = y1 * fw
+            let v00 = arr[r0 + x0]
+            let v10 = arr[r0 + x1]
+            let v01 = arr[r1 + x0]
+            let v11 = arr[r1 + x1]
+            let top = v00 + (v10 - v00) * wx
+            let bot = v01 + (v11 - v01) * wx
+            return top + (bot - top) * wy
+        }
+
+        for y in 0..<height {
+            let fy = (Float(y) + 0.5) * stepY - 0.5
+            let row = y * width
+            for x in 0..<width {
+                let fxBase = (Float(x) + 0.5) * stepX - 0.5
+                let fxL = fxBase + halfShiftFlowX
+                let fxR = fxBase - halfShiftFlowX
+                let idx = row + x
+                outULR[idx] = sampleBilinear(cleanULR, fxL, fy) * scalePx + dtxOut
+                outURL[idx] = sampleBilinear(cleanURL, fxR, fy) * scalePx - dtxOut
+                outFBL[idx] = sampleBilinear(fbLFlow, fxL, fy) * scalePx
+                outFBR[idx] = sampleBilinear(fbRFlow, fxR, fy) * scalePx
+            }
+        }
+
+        return StudioRAFTRebaselineField(
+            width: width,
+            height: height,
+            uLR: outULR,
+            uRL: outURL,
+            fbL: outFBL,
+            fbR: outFBR,
+            inlierRatio: waft.lrcInlierRatio,
+            isReliable: true,
+            isSwapped: isSwapped,
+            shiftDeltaX: shiftDeltaX
+        )
+    }
+
     // MARK: - Single-Call Convenience API
 
     /// 単発呼び出し用：フローから視差フィールド準備＋両眼 Re-baselining 合成まで一括実行する。
@@ -534,6 +686,284 @@ public enum StudioRAFTRebaseliner {
             usedMetal: false,
             elapsedMs: ms
         )
+    }
+
+    // MARK: - Arbitrary Single Virtual View Synthesis (Smooth Wiggle / Quilt / Lenticular)
+
+    /// 事前構築済み `StudioRAFTRebaselineField` を用いて、任意の仮想視点 `t` の 1 枚画像を合成する。
+    /// - `t == 0.0`: 左眼画像をそのまま返却（完全バイパス）
+    /// - `t == 1.0`: 右眼画像をそのまま返却（完全バイパス）
+    /// - `0.0 < t < 1.0`: 双方向 Z-Buffer 前方スプラッティング＋信頼度融合（内挿）
+    /// - `t < 0.0` / `t > 1.0`: 片眼 Z-Buffer 前方ワープ＋背景優先補完（微小外挿、最大 `[-0.35, 1.35]` にクランプ）
+    public static func synthesizeView(
+        leftRGB: [UInt8],
+        rightRGB: [UInt8],
+        field: StudioRAFTRebaselineField,
+        t: Double,
+        options: StudioRAFTRebaselinerOptions = .init()
+    ) -> StudioRAFTNovelViewResult {
+        let w = field.width
+        let h = field.height
+        let expectedBytes = w * h * 3
+        let clampedT = min(1.35, max(-0.35, t))
+
+        if abs(clampedT) < 1e-4 {
+            return StudioRAFTNovelViewResult(
+                rgb: leftRGB, width: w, height: h, appliedT: 0.0,
+                wasBypassed: true, bypassReason: "Identity left view (t=0.0)",
+                usedMetal: false, elapsedMs: 0.0
+            )
+        }
+        if abs(clampedT - 1.0) < 1e-4 {
+            return StudioRAFTNovelViewResult(
+                rgb: rightRGB, width: w, height: h, appliedT: 1.0,
+                wasBypassed: true, bypassReason: "Identity right view (t=1.0)",
+                usedMetal: false, elapsedMs: 0.0
+            )
+        }
+
+        guard w >= 16, h >= 16,
+              leftRGB.count == expectedBytes,
+              rightRGB.count == expectedBytes else {
+            return StudioRAFTNovelViewResult(
+                rgb: clampedT < 0.5 ? leftRGB : rightRGB,
+                width: w, height: h, appliedT: clampedT < 0.5 ? 0.0 : 1.0,
+                wasBypassed: true, bypassReason: "Invalid input buffer dimensions",
+                usedMetal: false, elapsedMs: 0.0
+            )
+        }
+
+        guard field.isReliable else {
+            return StudioRAFTNovelViewResult(
+                rgb: clampedT < 0.5 ? leftRGB : rightRGB,
+                width: w, height: h, appliedT: clampedT < 0.5 ? 0.0 : 1.0,
+                wasBypassed: true,
+                bypassReason: String(format: "Unreliable disparity field (%.1f%%)", field.inlierRatio * 100.0),
+                usedMetal: false, elapsedMs: 0.0
+            )
+        }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        if options.useMetal,
+           let outRGB = synthesizeSingleViewWithMetal(
+               leftRGB: leftRGB,
+               rightRGB: rightRGB,
+               field: field,
+               targetT: Float(clampedT),
+               options: options
+           ) {
+            let ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+            return StudioRAFTNovelViewResult(
+                rgb: outRGB, width: w, height: h, appliedT: clampedT,
+                wasBypassed: false, bypassReason: nil,
+                usedMetal: true, elapsedMs: ms
+            )
+        }
+
+        let cpuRGB = synthesizeSingleViewWithCPU(
+            leftRGB: leftRGB,
+            rightRGB: rightRGB,
+            field: field,
+            targetT: Float(clampedT),
+            options: options
+        )
+        let ms = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+        return StudioRAFTNovelViewResult(
+            rgb: cpuRGB, width: w, height: h, appliedT: clampedT,
+            wasBypassed: false, bypassReason: nil,
+            usedMetal: false, elapsedMs: ms
+        )
+    }
+
+    private static func synthesizeSingleViewWithMetal(
+        leftRGB: [UInt8],
+        rightRGB: [UInt8],
+        field: StudioRAFTRebaselineField,
+        targetT: Float,
+        options: StudioRAFTRebaselinerOptions
+    ) -> [UInt8]? {
+        let pipe = MetalPipeline.shared
+        guard pipe.isAvailable,
+              let queue = pipe.queue,
+              let clearState = pipe.clearState,
+              let splatZState = pipe.splatZState,
+              let splatColorState = pipe.splatColorState,
+              let fuseState = pipe.fuseState,
+              let inpaintState = pipe.inpaintState else {
+            return nil
+        }
+
+        let w = field.width
+        let h = field.height
+        let n = w * h
+        let isInterp = (targetT > 0.0 && targetT < 1.0)
+        let depthSign: Float = field.isSwapped ? 1.0 : -1.0
+        let spanJump = max(2.5, Float(w) * 0.005)
+
+        let mode: Int32
+        let shiftL: Float
+        let shiftR: Float
+        if isInterp {
+            mode = 0
+            shiftL = targetT
+            shiftR = 1.0 - targetT
+        } else if targetT < 0.0 {
+            mode = 1
+            shiftL = targetT
+            shiftR = 0.0
+        } else {
+            mode = 2
+            shiftL = 0.0
+            shiftR = 1.0 - targetT
+        }
+
+        pipe.lock.lock()
+        defer { pipe.lock.unlock() }
+
+        return autoreleasepool {
+            guard let sb = pipe.obtainScratchLocked(pixelCount: n),
+                  let cmdBuf = queue.makeCommandBuffer() else {
+                return nil
+            }
+
+            let byteRGB = n * 3
+            let byteFloat = n * MemoryLayout<Float>.size
+            leftRGB.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(sb.bufSrcL.contents(), base, byteRGB) }
+            }
+            rightRGB.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(sb.bufSrcR.contents(), base, byteRGB) }
+            }
+            field.uLR.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(sb.bufULR.contents(), base, byteFloat) }
+            }
+            field.uRL.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(sb.bufURL.contents(), base, byteFloat) }
+            }
+            field.fbL.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(sb.bufFBL.contents(), base, byteFloat) }
+            }
+            field.fbR.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { memcpy(sb.bufFBR.contents(), base, byteFloat) }
+            }
+
+            var uniforms = RebaselineUniforms(
+                width: Int32(w),
+                height: Int32(h),
+                shiftFactorL: shiftL,
+                shiftFactorR: shiftR,
+                depthSign: depthSign,
+                tauZ: options.zDepthStepThresholdPx,
+                fbSigma: max(0.25, options.fbSigmaPx),
+                spanJumpThresh: spanJump,
+                blendWeightR: min(1.0, max(0.0, targetT)),
+                mode: mode,
+                maxInpaintRadius: isInterp ? 32 : 96
+            )
+
+            let tg2D = MTLSize(width: 16, height: 16, depth: 1)
+            let grid2D = MTLSize(width: w, height: h, depth: 1)
+
+            if let enc = cmdBuf.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(clearState)
+                enc.setBuffer(sb.bufZL, offset: 0, index: 0)
+                enc.setBuffer(sb.bufZR, offset: 0, index: 1)
+                enc.setBuffer(sb.bufAccumL, offset: 0, index: 2)
+                enc.setBuffer(sb.bufAccumR, offset: 0, index: 3)
+                enc.setBytes(&uniforms, length: MemoryLayout<RebaselineUniforms>.size, index: 4)
+                enc.dispatchThreads(grid2D, threadsPerThreadgroup: tg2D)
+                enc.endEncoding()
+            }
+            if let enc = cmdBuf.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(splatZState)
+                enc.setBuffer(sb.bufULR, offset: 0, index: 0)
+                enc.setBuffer(sb.bufURL, offset: 0, index: 1)
+                enc.setBuffer(sb.bufZL, offset: 0, index: 2)
+                enc.setBuffer(sb.bufZR, offset: 0, index: 3)
+                enc.setBytes(&uniforms, length: MemoryLayout<RebaselineUniforms>.size, index: 4)
+                enc.dispatchThreads(grid2D, threadsPerThreadgroup: tg2D)
+                enc.endEncoding()
+            }
+            if let enc = cmdBuf.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(splatColorState)
+                enc.setBuffer(sb.bufSrcL, offset: 0, index: 0)
+                enc.setBuffer(sb.bufSrcR, offset: 0, index: 1)
+                enc.setBuffer(sb.bufULR, offset: 0, index: 2)
+                enc.setBuffer(sb.bufURL, offset: 0, index: 3)
+                enc.setBuffer(sb.bufFBL, offset: 0, index: 4)
+                enc.setBuffer(sb.bufFBR, offset: 0, index: 5)
+                enc.setBuffer(sb.bufZL, offset: 0, index: 6)
+                enc.setBuffer(sb.bufZR, offset: 0, index: 7)
+                enc.setBuffer(sb.bufAccumL, offset: 0, index: 8)
+                enc.setBuffer(sb.bufAccumR, offset: 0, index: 9)
+                enc.setBytes(&uniforms, length: MemoryLayout<RebaselineUniforms>.size, index: 10)
+                enc.dispatchThreads(grid2D, threadsPerThreadgroup: tg2D)
+                enc.endEncoding()
+            }
+            if let enc = cmdBuf.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(fuseState)
+                enc.setBuffer(sb.bufZL, offset: 0, index: 0)
+                enc.setBuffer(sb.bufZR, offset: 0, index: 1)
+                enc.setBuffer(sb.bufAccumL, offset: 0, index: 2)
+                enc.setBuffer(sb.bufAccumR, offset: 0, index: 3)
+                enc.setBuffer(sb.bufFusedRGBA, offset: 0, index: 4)
+                enc.setBuffer(sb.bufFusedZ, offset: 0, index: 5)
+                enc.setBytes(&uniforms, length: MemoryLayout<RebaselineUniforms>.size, index: 6)
+                enc.dispatchThreads(grid2D, threadsPerThreadgroup: tg2D)
+                enc.endEncoding()
+            }
+            if let enc = cmdBuf.makeComputeCommandEncoder() {
+                enc.setComputePipelineState(inpaintState)
+                enc.setBuffer(sb.bufFusedRGBA, offset: 0, index: 0)
+                enc.setBuffer(sb.bufFusedZ, offset: 0, index: 1)
+                enc.setBuffer(sb.bufOutL, offset: 0, index: 2)
+                enc.setBytes(&uniforms, length: MemoryLayout<RebaselineUniforms>.size, index: 3)
+                enc.dispatchThreads(grid2D, threadsPerThreadgroup: tg2D)
+                enc.endEncoding()
+            }
+
+            cmdBuf.commit()
+            cmdBuf.waitUntilCompleted()
+            guard cmdBuf.status == .completed else { return nil }
+
+            return [UInt8](unsafeUninitializedCapacity: byteRGB) { dst, count in
+                if let base = dst.baseAddress {
+                    memcpy(base, sb.bufOutL.contents(), byteRGB)
+                }
+                count = byteRGB
+            }
+        }
+    }
+
+    private static func synthesizeSingleViewWithCPU(
+        leftRGB: [UInt8],
+        rightRGB: [UInt8],
+        field: StudioRAFTRebaselineField,
+        targetT: Float,
+        options: StudioRAFTRebaselinerOptions
+    ) -> [UInt8] {
+        // scale = 1 - 2 * targetT とすると tL = targetT になる（内挿・左外挿とも完全一致）
+        if targetT <= 0.5 {
+            let synthScale = 1.0 - 2.0 * Double(targetT)
+            let (outL, _) = synthesizeWithCPU(
+                leftRGB: leftRGB,
+                rightRGB: rightRGB,
+                field: field,
+                scale: synthScale,
+                options: options
+            )
+            return outL
+        } else {
+            let synthScale = 2.0 * Double(targetT) - 1.0
+            let (_, outR) = synthesizeWithCPU(
+                leftRGB: leftRGB,
+                rightRGB: rightRGB,
+                field: field,
+                scale: synthScale,
+                options: options
+            )
+            return outR
+        }
     }
 
     // MARK: - Metal 3-Pass GPU Implementation
