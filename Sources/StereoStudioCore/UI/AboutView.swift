@@ -3,7 +3,7 @@ import SwiftUI
 /// アプリ別のブランド表示設定
 public struct AboutBrandInfo {
     /// 共通マイルストーンエディション名（表示ラベル専用・SemVer とは独立）
-    public static let defaultEditionLabel = "2026.12 · Shared Model Hub"
+    public static let defaultEditionLabel = "2026.12 · macOS 27 Native"
 
     public let prefixTitle: String
     public let suffixTitle: String
@@ -58,7 +58,7 @@ public struct AboutBrandInfo {
         badgeLetter: "P",
         subtitleKey: "premium_subtitle",
         engineTagline: "Apple Silicon Native | Panoramic & High-Fidelity 2.5D Stereo Engine",
-        fallbackVersion: "0.5.2",
+        fallbackVersion: "0.6.0",
         fallbackBuild: "1",
         websiteURL: URL(string: "https://panorstereo.p-media.jp/"),
         websiteLabel: "panorstereo.p-media.jp",
@@ -73,8 +73,8 @@ public struct AboutBrandInfo {
         badgeLetter: "D",
         subtitleKey: "premium_subtitle",
         engineTagline: "Apple Silicon Native | High-Fidelity 2.5D Depth Stereo Engine",
-        fallbackVersion: "0.4.2",
-        fallbackBuild: "0.4.2",
+        fallbackVersion: "0.5.0",
+        fallbackBuild: "0.5.0",
         websiteURL: URL(string: "https://depthstereo.p-media.jp/"),
         websiteLabel: "depthstereo.p-media.jp",
         copyrightText: "© 2026 DepthStereo Project. All rights reserved.",
@@ -88,8 +88,8 @@ public struct AboutBrandInfo {
         badgeLetter: "S",
         subtitleKey: "premium_subtitle",
         engineTagline: "Apple Silicon Native | Dual 3DGS Engine (SHARP & InfiniSplat)",
-        fallbackVersion: "2.3.2",
-        fallbackBuild: "2.3.2",
+        fallbackVersion: "2.4.0",
+        fallbackBuild: "2.4.0",
         websiteURL: URL(string: "https://splatstereo.p-media.jp/"),
         websiteLabel: "splatstereo.p-media.jp",
         copyrightText: "© 2026 SplatStereo Project. All rights reserved.",
@@ -103,7 +103,7 @@ public struct AboutBrandInfo {
         badgeLetter: "2",
         subtitleKey: nil,
         engineTagline: "2D Photo & Video to Stereoscopic 3D / Spatial Media Studio",
-        fallbackVersion: "0.2.3",
+        fallbackVersion: "0.3.0",
         fallbackBuild: "1",
         websiteURL: URL(string: "https://2dtostereo.p-media.jp/"),
         websiteLabel: "2dtostereo.p-media.jp",

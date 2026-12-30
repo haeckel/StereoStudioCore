@@ -743,8 +743,13 @@ final class StereoStudioCoreTests: XCTestCase {
             XCTAssertEqual(brand.updateJsonURL.lastPathComponent, "update-macos27.json")
             XCTAssertEqual(brand.websiteURL.scheme, "https")
             XCTAssertFalse(brand.fallbackVersion.isEmpty)
-            XCTAssertTrue(brand.defaultDMGFileName.hasSuffix(".dmg"))
+            XCTAssertTrue(brand.defaultDMGFileName.hasSuffix("-macOS27.dmg"))
         }
+        XCTAssertEqual(StudioUpdateBrandConfig.panorStereo.bundleIdentifier, "com.okano.PanorStereo")
+        XCTAssertEqual(StudioUpdateBrandConfig.depthStereo.bundleIdentifier, "com.okano.DepthStereo")
+        XCTAssertEqual(StudioUpdateBrandConfig.splatStereo.bundleIdentifier, "com.okano.SplatStereo")
+        XCTAssertEqual(StudioUpdateBrandConfig.viewStereo.bundleIdentifier, "jp.p-media.ViewStereo")
+        XCTAssertEqual(StudioUpdateBrandConfig.twoDToStereo.bundleIdentifier, "jp.p-media.2DtoStereo")
 
         // minimum_supported_version を含み minimum_macos_version 省略の後方互換スキーマはデコード成功
         let validJSON = """
@@ -1528,7 +1533,7 @@ final class StereoStudioCoreTests: XCTestCase {
         XCTAssertEqual(update.appName, "2DtoStereo")
         XCTAssertEqual(update.bundleIdentifier, "jp.p-media.2DtoStereo")
         XCTAssertEqual(update.updateJsonURL.absoluteString, "https://2dtostereo.p-media.jp/update-macos27.json")
-        XCTAssertEqual(update.defaultDMGFileName, "2DtoStereo.dmg")
+        XCTAssertEqual(update.defaultDMGFileName, "2DtoStereo-macOS27.dmg")
     }
 
     func testCleanPlateGeneratorReleaseCachedModelIsThreadSafe() {

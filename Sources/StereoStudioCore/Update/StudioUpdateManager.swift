@@ -35,32 +35,32 @@ public struct StudioUpdateBrandConfig {
 
     public static let panorStereo = StudioUpdateBrandConfig(
         appName: "PanorStereo",
-        bundleIdentifier: "jp.p-media.PanorStereo",
+        bundleIdentifier: "com.okano.PanorStereo",
         updateJsonURL: URL(string: "https://panorstereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://panorstereo.p-media.jp")!,
-        fallbackVersion: "0.5.2",
+        fallbackVersion: "0.6.0",
         skippedVersionDefaultsKey: "PanorStereo_SkippedVersion",
-        defaultDMGFileName: "PanorStereo.dmg"
+        defaultDMGFileName: "PanorStereo-macOS27.dmg"
     )
 
     public static let depthStereo = StudioUpdateBrandConfig(
         appName: "DepthStereo",
-        bundleIdentifier: "jp.p-media.DepthStereo",
+        bundleIdentifier: "com.okano.DepthStereo",
         updateJsonURL: URL(string: "https://depthstereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://depthstereo.p-media.jp")!,
-        fallbackVersion: "0.4.2",
+        fallbackVersion: "0.5.0",
         skippedVersionDefaultsKey: "DepthStereo_SkippedVersion",
-        defaultDMGFileName: "DepthStereo.dmg"
+        defaultDMGFileName: "DepthStereo-macOS27.dmg"
     )
 
     public static let splatStereo = StudioUpdateBrandConfig(
         appName: "SplatStereo",
-        bundleIdentifier: "jp.p-media.SplatStereo",
+        bundleIdentifier: "com.okano.SplatStereo",
         updateJsonURL: URL(string: "https://splatstereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://splatstereo.p-media.jp")!,
-        fallbackVersion: "2.3.2",
+        fallbackVersion: "2.4.0",
         skippedVersionDefaultsKey: "SplatStereo_SkippedVersion",
-        defaultDMGFileName: "SplatStereo.dmg"
+        defaultDMGFileName: "SplatStereo-macOS27.dmg"
     )
 
     public static let viewStereo = StudioUpdateBrandConfig(
@@ -68,9 +68,9 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.ViewStereo",
         updateJsonURL: URL(string: "https://viewstereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://viewstereo.p-media.jp")!,
-        fallbackVersion: "0.7.2",
+        fallbackVersion: "0.8.0",
         skippedVersionDefaultsKey: "ViewStereo_SkippedVersion",
-        defaultDMGFileName: "ViewStereo.dmg"
+        defaultDMGFileName: "ViewStereo-macOS27.dmg"
     )
 
     public static let twoDToStereo = StudioUpdateBrandConfig(
@@ -78,9 +78,9 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.2DtoStereo",
         updateJsonURL: URL(string: "https://2dtostereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://2dtostereo.p-media.jp")!,
-        fallbackVersion: "0.2.3",
+        fallbackVersion: "0.3.0",
         skippedVersionDefaultsKey: "2DtoStereo_SkippedVersion",
-        defaultDMGFileName: "2DtoStereo.dmg"
+        defaultDMGFileName: "2DtoStereo-macOS27.dmg"
     )
 
     /// 現在のメインバンドルIDからデフォルトのブランド設定を推測する
