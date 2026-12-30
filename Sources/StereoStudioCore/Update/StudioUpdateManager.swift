@@ -48,7 +48,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "com.okano.DepthStereo",
         updateJsonURL: URL(string: "https://depthstereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://depthstereo.p-media.jp")!,
-        fallbackVersion: "0.5.0",
+        fallbackVersion: "0.5.1",
         skippedVersionDefaultsKey: "DepthStereo_SkippedVersion",
         defaultDMGFileName: "DepthStereo-macOS27.dmg"
     )
@@ -58,7 +58,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "com.okano.SplatStereo",
         updateJsonURL: URL(string: "https://splatstereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://splatstereo.p-media.jp")!,
-        fallbackVersion: "2.4.0",
+        fallbackVersion: "2.4.1",
         skippedVersionDefaultsKey: "SplatStereo_SkippedVersion",
         defaultDMGFileName: "SplatStereo-macOS27.dmg"
     )
@@ -68,7 +68,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.ViewStereo",
         updateJsonURL: URL(string: "https://viewstereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://viewstereo.p-media.jp")!,
-        fallbackVersion: "0.8.0",
+        fallbackVersion: "0.8.1",
         skippedVersionDefaultsKey: "ViewStereo_SkippedVersion",
         defaultDMGFileName: "ViewStereo-macOS27.dmg"
     )
