@@ -68,7 +68,7 @@ public struct StudioUpdateBrandConfig {
         bundleIdentifier: "jp.p-media.ViewStereo",
         updateJsonURL: URL(string: "https://viewstereo.p-media.jp/update-macos27.json")!,
         websiteURL: URL(string: "https://viewstereo.p-media.jp")!,
-        fallbackVersion: "0.8.1",
+        fallbackVersion: "0.8.2",
         skippedVersionDefaultsKey: "ViewStereo_SkippedVersion",
         defaultDMGFileName: "ViewStereo-macOS27.dmg"
     )
