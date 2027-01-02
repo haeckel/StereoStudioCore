@@ -5,7 +5,7 @@ import Foundation
 import Vision
 
 /// Stereo Studio シリーズ共通の単眼 AI 深度推定 ＆ DIBR 2D-3D コンバージョンシンセサイザー
-/// 全9種の単眼深度推定 Core ML エンジン（Depth Anything V2/V3 / MoGe-2 / Apple Depth Pro / Depth Pro 2）および
+/// 全10種の単眼深度推定 Core ML エンジン（Depth Anything V2/V3 / MoGe-2 / Apple Depth Pro / Depth Pro 2）および
 /// Apple Vision ネイティブ深度に対応し、単眼 RGB 画像から視差マップとステレオペアを合成する。
 ///
 /// 統一視差規約: `0.0 = 奥 (無限遠 / 最遠背景) 〜 1.0 = 手前 (最近接前景)`
@@ -17,6 +17,7 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
     private var cachedVNModel: VNCoreMLModel? = nil
     private var loadedModelURL: URL? = nil
     private var loadedComputeUnits: MLComputeUnits? = nil
+    private var loadedFunctionName: String? = nil
 
     private init() {}
 
@@ -38,6 +39,7 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
         cachedVNModel = nil
         loadedModelURL = nil
         loadedComputeUnits = nil
+        loadedFunctionName = nil
         stateLock.unlock()
         StudioCleanPlateGenerator.releaseCachedModel()
     }
@@ -64,6 +66,7 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
 
         let fallbackOrder: [StudioDepthEngine] = [
             .depthAnythingV2Small,
+            .depthPro2Huge,
             .depthPro2Large,
             .depthPro2Base,
             .depthPro2Small,
@@ -99,11 +102,19 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
 
     // MARK: - Core ML Model Loading
 
-    private func loadMLModel(url: URL, engine: StudioDepthEngine) throws -> MLModel {
+    private func loadMLModel(
+        url: URL,
+        engine: StudioDepthEngine,
+        functionName: String? = nil
+    ) throws -> MLModel {
         let targetUnits: MLComputeUnits = engine.prefersCPUAndGPU ? .cpuAndGPU : .all
+        let effectiveFunctionName: String? = engine.isDepthPro2Engine ? functionName : nil
 
         stateLock.lock()
-        if let existing = cachedModel, loadedModelURL == url, loadedComputeUnits == targetUnits {
+        if let existing = cachedModel,
+           loadedModelURL == url,
+           loadedComputeUnits == targetUnits,
+           loadedFunctionName == effectiveFunctionName {
             stateLock.unlock()
             return existing
         }
@@ -125,7 +136,21 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
 
         let config = MLModelConfiguration()
         config.computeUnits = targetUnits
-        let model = try MLModel(contentsOf: compiledURL, configuration: config)
+        if let fnName = effectiveFunctionName {
+            config.functionName = fnName
+        }
+
+        let model: MLModel
+        var resolvedFunctionName = effectiveFunctionName
+        do {
+            model = try MLModel(contentsOf: compiledURL, configuration: config)
+        } catch where effectiveFunctionName != nil {
+            // 指定の multi-function 解像度（例: res_1280x720）が存在しないパッケージでは既定関数へ安全フォールバック
+            let fallbackConfig = MLModelConfiguration()
+            fallbackConfig.computeUnits = targetUnits
+            model = try MLModel(contentsOf: compiledURL, configuration: fallbackConfig)
+            resolvedFunctionName = nil
+        }
 
         stateLock.lock()
         cachedModel = model
@@ -134,6 +159,7 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
             : nil
         loadedModelURL = url
         loadedComputeUnits = targetUnits
+        loadedFunctionName = resolvedFunctionName
         stateLock.unlock()
 
         return model
@@ -148,7 +174,8 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
         height: Int,
         preferredEngine: StudioDepthEngine,
         releaseAfterInference: Bool,
-        preferredAppFolder: String = "ViewStereo"
+        preferredAppFolder: String = "ViewStereo",
+        depthPro2Resolution: StudioDepthPro2Resolution = .standard480p
     ) -> (disparity: [Float], width: Int, height: Int, engineName: String, coreMLEngine: StudioDepthEngine?, elapsedMs: Double)? {
         guard let cgImg = Self.createCGImage(from: rgb, width: width, height: height) else {
             return nil
@@ -157,7 +184,8 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
             cgImage: cgImg,
             preferredEngine: preferredEngine,
             releaseAfterInference: releaseAfterInference,
-            preferredAppFolder: preferredAppFolder
+            preferredAppFolder: preferredAppFolder,
+            depthPro2Resolution: depthPro2Resolution
         )
     }
 
@@ -166,7 +194,8 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
         cgImage: CGImage,
         preferredEngine: StudioDepthEngine,
         releaseAfterInference: Bool,
-        preferredAppFolder: String = "ViewStereo"
+        preferredAppFolder: String = "ViewStereo",
+        depthPro2Resolution: StudioDepthPro2Resolution = .standard480p
     ) -> (disparity: [Float], width: Int, height: Int, engineName: String, coreMLEngine: StudioDepthEngine?, elapsedMs: Double) {
         let t0 = CFAbsoluteTimeGetCurrent()
 
@@ -177,7 +206,11 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
         }
 
         if let resolved = resolveDepthModelURL(preferredEngine: preferredEngine, preferredAppFolder: preferredAppFolder),
-           let model = try? loadMLModel(url: resolved.url, engine: resolved.engine) {
+           let model = try? loadMLModel(
+               url: resolved.url,
+               engine: resolved.engine,
+               functionName: resolved.engine.isDepthPro2Engine ? depthPro2Resolution.coreMLFunctionName : nil
+           ) {
             if let res = runEngineSpecificInference(model: model, engine: resolved.engine, cgImage: cgImage) {
                 let elapsed = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
                 let label = resolved.isFallback
@@ -234,7 +267,7 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
             let label = prep.isFallback ? "\(prep.engine.shortLabel) [Fallback]" : prep.engine.shortLabel
             do {
                 switch prep.engine {
-                case .depthPro2Small, .depthPro2Base, .depthPro2Large:
+                case .depthPro2Small, .depthPro2Base, .depthPro2Large, .depthPro2Huge:
                     let raw = try runDepthPro2RawInference(model: prep.model, cgImage: cgImage, externalState: externalState)
                     let (pLow, pHigh) = Self.computeRobustPercentiles(raw.values, positiveOnly: true)
                     return RawVideoDepthFrame(rawDisparity: raw.values, width: raw.width, height: raw.height, pLow: pLow, pHigh: pHigh, validMask: nil, engineName: label, coreMLEngine: prep.engine)
@@ -289,7 +322,7 @@ public final class StudioVideoDepthSynthesizer: @unchecked Sendable {
     ) -> (disparity: [Float], width: Int, height: Int)? {
         do {
             switch engine {
-            case .depthPro2Small, .depthPro2Base, .depthPro2Large:
+            case .depthPro2Small, .depthPro2Base, .depthPro2Large, .depthPro2Huge:
                 return try runDepthPro2Inference(model: model, cgImage: cgImage)
 
             case .depthPro:

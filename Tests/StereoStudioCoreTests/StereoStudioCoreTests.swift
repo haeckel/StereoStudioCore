@@ -715,7 +715,7 @@ final class StereoStudioCoreTests: XCTestCase {
 
     func testStudioDepthEngineCatalogIntegrity() {
         let all = StudioDepthEngine.allCases
-        XCTAssertEqual(all.count, 9)
+        XCTAssertEqual(all.count, 10)
         XCTAssertEqual(Set(all.map(\.rawValue)).count, all.count, "rawValue must be unique")
         XCTAssertNil(StudioDepthEngine(rawValue: 6), "rawValue 6 must remain reserved")
 
@@ -733,6 +733,13 @@ final class StereoStudioCoreTests: XCTestCase {
         XCTAssertTrue(StudioDepthEngine.depthPro2Large.isDepthPro2Engine)
         XCTAssertTrue(StudioDepthEngine.depthPro2Large.isAppleEngine)
         XCTAssertTrue(StudioDepthEngine.depthPro2Large.prefersCPUAndGPU)
+        XCTAssertEqual(StudioDepthEngine.depthPro2Huge.rawValue, 10)
+        XCTAssertTrue(StudioDepthEngine.depthPro2Huge.isDepthPro2Engine)
+        XCTAssertTrue(StudioDepthEngine.depthPro2Huge.isAppleEngine)
+        XCTAssertTrue(StudioDepthEngine.depthPro2Huge.prefersCPUAndGPU)
+        XCTAssertEqual(StudioDepthEngine.depthPro2Huge.primaryPackageName, "depthpro2-h_w4.mlpackage")
+        XCTAssertNil(StudioDepthPro2Resolution.standard480p.coreMLFunctionName)
+        XCTAssertEqual(StudioDepthPro2Resolution.high720p.coreMLFunctionName, "res_1280x720")
         XCTAssertFalse(StudioDepthEngine.depthAnythingV2Small.prefersCPUAndGPU)
     }
 

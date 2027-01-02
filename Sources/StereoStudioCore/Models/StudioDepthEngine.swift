@@ -13,6 +13,7 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
     case depthPro2Small = 7
     case depthPro2Base = 8
     case depthPro2Large = 9
+    case depthPro2Huge = 10
 
     public var id: Int { rawValue }
 
@@ -27,6 +28,7 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
         case .depthPro2Small:       return "✨ Depth Pro 2 S (高速)"
         case .depthPro2Base:        return "✨ Depth Pro 2 B (標準)"
         case .depthPro2Large:       return "💎 Depth Pro 2 L (高精細)"
+        case .depthPro2Huge:        return "👑 Depth Pro 2 H+ (最高峰)"
         }
     }
 
@@ -41,6 +43,7 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
         case .depthPro2Small:       return "Apple Depth Pro 2 Small (854x480・超高速/動画安定)"
         case .depthPro2Base:        return "Apple Depth Pro 2 Base (854x480・バランス/動画安定)"
         case .depthPro2Large:       return "Apple Depth Pro 2 Large (854x480・超高精細/動画安定)"
+        case .depthPro2Huge:        return "Apple Depth Pro 2 H+ (854x480・フラッグシップ最高精度)"
         }
     }
 
@@ -55,6 +58,7 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
         case .depthPro2Small:       return "Apple Depth Pro 2 Small (854x480 · Fast)"
         case .depthPro2Base:        return "Apple Depth Pro 2 Base (854x480 · Balanced)"
         case .depthPro2Large:       return "Apple Depth Pro 2 Large (854x480 · Ultra-Detailed)"
+        case .depthPro2Huge:        return "Apple Depth Pro 2 H+ (854x480 · Flagship Quality)"
         }
     }
 
@@ -69,6 +73,7 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
         case .depthPro2Small:       return "約51MB · ピーク1.5GB · Apple AMLR · 動画一貫性+実寸深度"
         case .depthPro2Base:        return "約188MB · ピーク2.5GB · Apple AMLR · 動画一貫性+実寸深度"
         case .depthPro2Large:       return "約891MB · ピーク4.0GB · Apple AMLR · 最高峰境界+動画一貫性"
+        case .depthPro2Huge:        return "約1.6GB · ピーク6.0GB · Apple AMLR · 最上位H+境界+動画一貫性"
         }
     }
 
@@ -83,6 +88,7 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
         case .depthPro2Small:       return "~51MB · Peak 1.5GB · Apple AMLR · High-Speed Metric"
         case .depthPro2Base:        return "~188MB · Peak 2.5GB · Apple AMLR · Balanced Metric"
         case .depthPro2Large:       return "~891MB · Peak 4.0GB · Apple AMLR · Top-Tier Edges"
+        case .depthPro2Huge:        return "~1.6GB · Peak 6.0GB · Apple AMLR · Flagship H+ Quality"
         }
     }
 
@@ -91,7 +97,7 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
     }
 
     public var isDepthPro2Engine: Bool {
-        self == .depthPro2Small || self == .depthPro2Base || self == .depthPro2Large
+        self == .depthPro2Small || self == .depthPro2Base || self == .depthPro2Large || self == .depthPro2Huge
     }
 
     public var isAppleEngine: Bool {
@@ -143,7 +149,7 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
                 "Kaziko/moge-2-vitl-normal-coreml",
                 "mlboydaisuke/MoGe-2-ViT-B-CoreML"
             ]
-        case .depthPro2Small, .depthPro2Base, .depthPro2Large:
+        case .depthPro2Small, .depthPro2Base, .depthPro2Large, .depthPro2Huge:
             return [
                 "apple/DepthPro2-coreml"
             ]
@@ -162,6 +168,7 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
         case .depthPro2Small:       return "depthpro2-s_w4.mlpackage"
         case .depthPro2Base:        return "depthpro2-b_w4.mlpackage"
         case .depthPro2Large:       return "depthpro2-l_w4.mlpackage"
+        case .depthPro2Huge:        return "depthpro2-h_w4.mlpackage"
         }
     }
 
@@ -237,6 +244,11 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
                 "depthpro2-l_w4.mlmodelc",
                 "depthpro2-l_w4.mlpackage"
             ]
+        case .depthPro2Huge:
+            return [
+                "depthpro2-h_w4.mlmodelc",
+                "depthpro2-h_w4.mlpackage"
+            ]
         }
     }
 
@@ -272,5 +284,38 @@ public enum StudioDepthEngine: Int, CaseIterable, Identifiable, Sendable {
     /// いずれかの Core ML 深度モデルが利用可能か
     public static func isAnyModelInstalled(preferredAppFolder: String) -> Bool {
         allCases.contains { $0.isInstalled(preferredAppFolder: preferredAppFolder) }
+    }
+}
+
+/// Apple Depth Pro 2 Multi-function Core ML パッケージの入力解像度プリセット。
+/// `apple/DepthPro2-coreml` の `.mlpackage` に内蔵された `res_<W>x<H>` 関数を選択する。
+public enum StudioDepthPro2Resolution: String, CaseIterable, Identifiable, Sendable {
+    /// 標準 480p（パッケージ既定 `res_854x480`・高速/低メモリ・動画推奨）
+    case standard480p = "res_854x480"
+    /// 高精細 720p（`res_1280x720`・静止画高精細向け・大容量ユニファイドメモリ推奨）
+    case high720p = "res_1280x720"
+
+    public var id: String { rawValue }
+
+    /// Core ML `MLModelConfiguration.functionName` へ渡す関数名（標準は nil として既定関数を利用）
+    public var coreMLFunctionName: String? {
+        switch self {
+        case .standard480p: return nil
+        case .high720p:     return "res_1280x720"
+        }
+    }
+
+    public var displayName: String {
+        switch self {
+        case .standard480p: return "標準 480p (854×480・推奨)"
+        case .high720p:     return "高精細 720p (1280×720・大容量メモリ推奨)"
+        }
+    }
+
+    public var displayNameEN: String {
+        switch self {
+        case .standard480p: return "Standard 480p (854×480 · Recommended)"
+        case .high720p:     return "High-Res 720p (1280×720 · High Memory)"
+        }
     }
 }
